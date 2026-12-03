@@ -58,36 +58,57 @@ async function calculateDataHash(data) {
 window.calculateDataHash = calculateDataHash;
 
 function openExamDB() {
+    const ensureStores = (db) => {
+        if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+        if (!db.objectStoreNames.contains('scribeVault')) db.createObjectStore('scribeVault');
+        if (!db.objectStoreNames.contains('allotmentVault')) db.createObjectStore('allotmentVault');
+    };
+    const attachCloseOnVersionChange = (db) => {
+        try { db.onversionchange = () => { try { db.close(); } catch (_) {} }; } catch (_) {}
+    };
+    const handleSuccess = (db, resolve, reject) => {
+        if (db.version && (!window.IDB_VERSION || db.version > window.IDB_VERSION)) {
+            window.IDB_VERSION = db.version;
+        }
+        // 🛡️ Self-healing check: if database opened without required stores, auto-upgrade
+        if (!db.objectStoreNames.contains(IDB_STORE) ||
+            !db.objectStoreNames.contains('scribeVault') ||
+            !db.objectStoreNames.contains('allotmentVault')) {
+            const nextVer = (db.version || window.IDB_VERSION || 5) + 1;
+            window.IDB_VERSION = nextVer;
+            db.close();
+            const upReq = indexedDB.open(IDB_NAME, nextVer);
+            upReq.onupgradeneeded = ue => ensureStores(ue.target.result);
+            upReq.onsuccess = ue => {
+                attachCloseOnVersionChange(ue.target.result);
+                resolve(ue.target.result);
+            };
+            upReq.onerror = ue => reject(ue.target.error);
+            upReq.onblocked = () => console.warn('IndexedDB upgrade blocked by another tab.');
+            return;
+        }
+        attachCloseOnVersionChange(db);
+        resolve(db);
+    };
+
     return new Promise((resolve, reject) => {
-        const req = indexedDB.open(IDB_NAME, IDB_VERSION);
-        req.onupgradeneeded = e => {
-            const db = e.target.result;
-            if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
-            if (!db.objectStoreNames.contains('scribeVault')) db.createObjectStore('scribeVault');
-            if (!db.objectStoreNames.contains('allotmentVault')) db.createObjectStore('allotmentVault');
-        };
-        req.onsuccess = e => {
-            const db = e.target.result;
-            // 🛡️ Self-healing check: if database opened without required stores, auto-upgrade
-            if (!db.objectStoreNames.contains(IDB_STORE) || 
-                !db.objectStoreNames.contains('scribeVault') || 
-                !db.objectStoreNames.contains('allotmentVault')) {
-                const nextVer = (db.version || IDB_VERSION) + 1;
-                db.close();
-                const upReq = indexedDB.open(IDB_NAME, nextVer);
-                upReq.onupgradeneeded = ue => {
-                    const udb = ue.target.result;
-                    if (!udb.objectStoreNames.contains(IDB_STORE)) udb.createObjectStore(IDB_STORE);
-                    if (!udb.objectStoreNames.contains('scribeVault')) udb.createObjectStore('scribeVault');
-                    if (!udb.objectStoreNames.contains('allotmentVault')) udb.createObjectStore('allotmentVault');
-                };
-                upReq.onsuccess = ue => resolve(ue.target.result);
-                upReq.onerror = ue => reject(ue.target.error);
+        const targetVer = window.IDB_VERSION || 5;
+        const req = indexedDB.open(IDB_NAME, targetVer);
+        req.onupgradeneeded = e => ensureStores(e.target.result);
+        req.onsuccess = e => handleSuccess(e.target.result, resolve, reject);
+        req.onblocked = () => console.warn('IndexedDB open blocked by another tab.');
+        req.onerror = e => {
+            const err = e.target.error;
+            if (err && err.name === 'VersionError') {
+                // Existing DB version is higher (e.g. after prior auto-upgrade); open current version
+                const fallbackReq = indexedDB.open(IDB_NAME);
+                fallbackReq.onupgradeneeded = fe => ensureStores(fe.target.result);
+                fallbackReq.onsuccess = fe => handleSuccess(fe.target.result, resolve, reject);
+                fallbackReq.onerror = fe => reject(fe.target.error);
                 return;
             }
-            resolve(db);
+            reject(err);
         };
-        req.onerror = e => reject(e.target.error);
     });
 }
 window.openExamDB = openExamDB;
@@ -849,6 +870,20 @@ function dismissLoader() {
     }
 }
 
+// Timeout wrapper so hung network/Firestore queries fail gracefully instead of stalling startup
+function withTimeout(promise, ms, label = 'Operation timed out') {
+    let timerId;
+    const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(() => {
+            const err = new Error(label);
+            err.code = 'timeout';
+            reject(err);
+        }, ms);
+    });
+    return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timerId));
+}
+window.withTimeout = withTimeout;
+
 // Unified, robust finalizeAppLoad
 async function finalizeAppLoad() {
     if (window._isAppFinalized) return;
@@ -861,14 +896,25 @@ async function finalizeAppLoad() {
 
     updateLoaderProgress(95, "Finalizing workspace...");
     try {
-        if (typeof migrateFromLocalStorage === 'function') await migrateFromLocalStorage();
+        const fnMigrate = typeof migrateFromLocalStorage === 'function' ? migrateFromLocalStorage : window.migrateFromLocalStorage;
+        if (typeof fnMigrate === 'function') await fnMigrate();
         if (typeof compactRoomAllotmentsInStorage === 'function') compactRoomAllotmentsInStorage();
         if (typeof initTwoTierStorageShield === 'function') await initTwoTierStorageShield();
-        if (typeof populateAllExamDropdowns === 'function') populateAllExamDropdowns();
+
+        const fnLoadInitial = typeof loadInitialData === 'function' ? loadInitialData : window.loadInitialData;
+        const curStudents = typeof window.getMyAllStudentData === 'function' ? window.getMyAllStudentData() : [];
+        if ((!Array.isArray(curStudents) || curStudents.length === 0) && !window._initialLocalDataLoaded && typeof fnLoadInitial === 'function') {
+            await fnLoadInitial();
+        }
+
+        const fnPopulateExams = typeof populateAllExamDropdowns === 'function' ? populateAllExamDropdowns : window.populateAllExamDropdowns;
+        if (typeof fnPopulateExams === 'function') fnPopulateExams();
         if (typeof updateDashboard === 'function') updateDashboard();
-        if (typeof renderExamNameSettings === 'function') renderExamNameSettings();
+        const fnRenderExams = typeof renderExamNameSettings === 'function' ? renderExamNameSettings : window.renderExamNameSettings;
+        if (typeof fnRenderExams === 'function') fnRenderExams();
         if (typeof loadGlobalScribeList === 'function') loadGlobalScribeList();
-        if (typeof restoreActiveTab === 'function') restoreActiveTab();
+        const fnRestoreTab = typeof restoreActiveTab === 'function' ? restoreActiveTab : window.restoreActiveTab;
+        if (typeof fnRestoreTab === 'function') fnRestoreTab();
         if (typeof window.checkOrphanedSessionsBadge === 'function') window.checkOrphanedSessionsBadge();
     } catch (err) {
         console.warn("finalizeAppLoad warning:", err);
@@ -923,10 +969,17 @@ document.addEventListener('DOMContentLoaded', () => {
     updateLoaderProgress(10, "Loading local configuration & settings...");
 
     // --- SAFETY TIMEOUT: Gracefully finalize app if network or scripts stall ---
-    window._loaderSafetyTimer = setTimeout(function() {
+    window._loaderSafetyTimer = setTimeout(async function() {
         if (!window._isAppFinalized) {
             console.warn('⚠️ Loader safety timeout fired — finalizing app with available data.');
-            if (typeof finalizeAppLoad === 'function') finalizeAppLoad();
+            const syncEl = document.getElementById('sync-status');
+            if (syncEl && (syncEl.textContent === 'Searching...' || syncEl.textContent === 'Connecting...')) {
+                const fnStatus = typeof updateSyncStatus === 'function' ? updateSyncStatus : window.updateSyncStatus;
+                if (typeof fnStatus === 'function') {
+                    fnStatus(navigator.onLine ? 'Cloud Slow (Local)' : 'Offline (Local)', 'error');
+                }
+            }
+            if (typeof finalizeAppLoad === 'function') await finalizeAppLoad();
         }
     }, 15000); // 15 seconds max wait for slow connections
 
@@ -1042,6 +1095,7 @@ async function migrateFromLocalStorage() {
         }
     }
 }
+window.migrateFromLocalStorage = migrateFromLocalStorage;
 
 
 
@@ -1189,10 +1243,13 @@ async function migrateFromLocalStorage() {
     // [NEW] Network Connectivity Listeners
     window.addEventListener('online', () => {
         updateSyncStatus("Back Online", "success");
-        // If we are logged in and have a college ID, reconnect the live sync
+        // If we are logged in and have a college ID, reconnect the live sync; otherwise retry college lookup
         if (currentUser && currentCollegeId) {
             console.log("🌐 Network restored. Re-initializing cloud sync...");
             syncDataFromCloud(currentCollegeId);
+        } else if (currentUser && !currentCollegeId) {
+            console.log("🌐 Network restored. Retrying college workspace lookup...");
+            findMyCollege(currentUser);
         }
     });
 
@@ -1347,6 +1404,9 @@ async function migrateFromLocalStorage() {
         try {
             const docRef = await window.firebase.addDoc(window.firebase.collection(db, "colleges"), initialData);
             currentCollegeId = docRef.id;
+            window.currentCollegeId = docRef.id;
+            localStorage.setItem('my_college_id', docRef.id);
+            if (user && user.email) localStorage.setItem('my_college_user_email', user.email.toLowerCase());
             await UiModal.alert("Success", `✅ Database Created for "${newName}"!\nYou are the Admin.`);
             syncDataFromCloud(currentCollegeId);
             document.getElementById('cloud-migration-wrapper')?.classList.remove('hidden');
@@ -1410,6 +1470,7 @@ function populateAllExamDropdowns() {
         window.populateSessionOpsExamDropdown(editSelect ? editSelect.value : null);
     }
 }
+window.populateAllExamDropdowns = populateAllExamDropdowns;
 
 // --- SESSION OPS EXAM DROPDOWN POPULATOR ---
 // Populates the dropdown with ONLY exam names available in the currently selected exam session
@@ -2088,20 +2149,16 @@ window.recalcInvigSlots = async function () {
                 updateSyncStatus("Synced (Instant)", "success");
                 updateLoaderProgress(72, "Student records verified. Syncing exam sessions...");
             } else {
+                const controller = new AbortController();
+                const fetchTimer = setTimeout(() => controller.abort(), 15000);
                 try {
                     const { storage, ref, getDownloadURL } = window.firebase;
                     updateSyncStatus("Checking Firebase Storage...", "neutral");
                     updateLoaderProgress(65, "Downloading student database from cloud storage...");
                     const storageRef = ref(storage, `colleges/${collegeId}/data/examBaseData.json`);
-                    
-                    // 🛡️ 6-second timeout controller so weak connections never hang indefinitely
-                    const controller = new AbortController();
-                    const fetchTimer = setTimeout(() => controller.abort(), 6000);
-                    
-                    const url = await getDownloadURL(storageRef);
+
+                    const url = await withTimeout(getDownloadURL(storageRef), 10000, "Storage URL lookup timed out");
                     const response = await fetch(url, { signal: controller.signal });
-                    clearTimeout(fetchTimer);
-                    
                     const students = await response.json();
                     
                     if (students && students.length > 0) {
@@ -2123,12 +2180,14 @@ window.recalcInvigSlots = async function () {
                         localStorage.setItem('examAllKnownSessions', JSON.stringify(Array.from(sessions)));
                     }
                 } catch (e) {
-                    if (e.name === 'AbortError') {
+                    if (e.name === 'AbortError' || e.code === 'timeout') {
                         console.warn("⚠️ Storage download timed out (low connectivity). Falling back to local IndexedDB.");
                         updateSyncStatus("Offline / Cached Mode", "neutral");
                     } else {
                         console.warn("⚠️ Storage empty or fetch error, proceeding to Cloud Listener...", e);
                     }
+                } finally {
+                    clearTimeout(fetchTimer);
                 }
             }
 
@@ -2235,30 +2294,16 @@ window.recalcInvigSlots = async function () {
 
                                 if (needsFetch) {
                                     console.log(`📡 [Tier 2 Fetch]: Session "${sessionKey}" updated in cloud (${cloudSHash || 'count diff'}). Fetching fresh records...`);
-                                    const fetchPromise = getDoc(doc(db, 'colleges', currentCollegeId, 'session_students', docSnap.id))
-                                        .then(async studentDoc => {
-                                            if (studentDoc.exists()) {
-                                                const data = studentDoc.data();
-                                                let fetchedStudents = [];
-                                                if (data.isChunked) {
-                                                    let fullPayload = "";
-                                                    for (let i = 0; i < data.totalChunks; i++) {
-                                                        const chunkSnap = await getDoc(doc(db, 'colleges', currentCollegeId, 'session_students', `${docSnap.id}_chunk_${i}`));
-                                                        if (chunkSnap.exists()) fullPayload += chunkSnap.data().payload;
-                                                    }
-                                                    const combined = JSON.parse(fullPayload);
-                                                    if (combined.students) fetchedStudents = combined.students;
-                                                } else if (data.students) { 
-                                                    fetchedStudents = data.students; 
-                                                }
-                                                if (fetchedStudents.length > 0) {
-                                                    allStudents.push(...fetchedStudents);
-                                                    if (cloudSHash) {
-                                                        localSessionHashes[sessionKey] = cloudSHash;
-                                                    }
+                                    const fetchPromise = readSessionStudentsDoc(db, currentCollegeId, docSnap.id)
+                                        .then(fetchedStudents => {
+                                            if (fetchedStudents.length > 0) {
+                                                allStudents.push(...fetchedStudents);
+                                                if (cloudSHash) {
+                                                    localSessionHashes[sessionKey] = cloudSHash;
                                                 }
                                             }
-                                        });
+                                        })
+                                        .catch(err => console.warn(`⚠️ Session student fetch failed for "${sessionKey}":`, err));
                                     missingStudentsPromises.push(fetchPromise);
                                 } else {
                                     if (cloudSHash && !localSHash) {
@@ -2291,7 +2336,7 @@ window.recalcInvigSlots = async function () {
                         localStorage.setItem('examHistoricalMeta', JSON.stringify(allHistoricalMeta));
                         // ----------------------------------------------------------
 
-                        if (missingStudentsPromises.length > 0) await Promise.all(missingStudentsPromises);
+                        if (missingStudentsPromises.length > 0) await Promise.allSettled(missingStudentsPromises);
 
                         
                         // 🛡️ [RESURRECTION FIX]: Session-Aware Merge
@@ -2500,6 +2545,26 @@ loadInitialData();
 
 
 
+// Shared reader for V2 session_students (handles both inline and chunked payloads)
+async function readSessionStudentsDoc(db, cid, docId) {
+    if (!db || !cid || !docId || !window.firebase) return [];
+    const { getDoc, doc } = window.firebase;
+    const studentDoc = await getDoc(doc(db, 'colleges', cid, 'session_students', docId));
+    if (!studentDoc.exists()) return [];
+    const data = studentDoc.data();
+    if (data.isChunked) {
+        let fullPayload = "";
+        for (let i = 0; i < (data.totalChunks || 0); i++) {
+            const chunkSnap = await getDoc(doc(db, 'colleges', cid, 'session_students', `${docId}_chunk_${i}`));
+            if (chunkSnap.exists()) fullPayload += chunkSnap.data().payload;
+        }
+        if (!fullPayload) return [];
+        const combined = JSON.parse(fullPayload);
+        return Array.isArray(combined.students) ? combined.students : [];
+    }
+    return Array.isArray(data.students) ? data.students : [];
+}
+
 // ⚡ ON-DEMAND PAST EXAM FETCH ENGINE
 window.fetchHeavyDataOnDemand = async function(sessionKey) {
     if (!sessionKey || !window.currentCollegeId) return;
@@ -2514,17 +2579,15 @@ window.fetchHeavyDataOnDemand = async function(sessionKey) {
 
     updateSyncStatus("Downloading Past Exam Archive...", "neutral");
     try {
-        const { getDoc, doc, db } = window.firebase;
+        const { getDoc, doc, db, collection, query, orderBy, getDocs } = window.firebase;
         
         console.log(`📡 Fetching historical data for ID: [${sessionIdStr}]`);
 
-        const studentDoc = await getDoc(doc(db, 'colleges', currentCollegeId, 'session_students', sessionIdStr));
+        const freshStudents = await readSessionStudentsDoc(db, currentCollegeId, sessionIdStr);
         
-        if (studentDoc.exists() && studentDoc.data().students) {
+        if (freshStudents.length > 0) {
             
             // --- 🛡️ NEW: DEDUPLICATION SHIELD to block parallel-click bugs ---
-            const freshStudents = studentDoc.data().students;
-            
             const getSmartSessionKey = (d, t) => {
                 const dNorm = (d || "").replace(/[./-]/g, '');
                 const tUpper = (t || "").toUpperCase();
@@ -2550,26 +2613,26 @@ window.fetchHeavyDataOnDemand = async function(sessionKey) {
 
             jsonDataStore.innerHTML = JSON.stringify(allStudentData); // Sync the store
             await saveExamDataIDB(allStudentData);
+            if (typeof disable_edit_data_tab === 'function') disable_edit_data_tab(false);
+            if (typeof updateDashboard === 'function') updateDashboard();
 
-            // Do NOT rebuild dropdowns here
-            
-            
             // Do NOT rebuild dropdowns here — selections would be lost.
             // Each tab's change handler is responsible for rendering after this returns.
             updateSyncStatus("Past Exam Ready!", "success");
 
-                   } else {
+        } else {
              // 🛡️ SMART FALLBACK: Search older Firebase locations before giving up
              console.log("⚠️ V2 Session Students empty. Checking original session document...");
              updateSyncStatus("Checking Session Archive...", "neutral");
              
-             const { getDoc, doc, db } = window.firebase;
              const baseDoc = await getDoc(doc(db, 'colleges', currentCollegeId, 'sessions', sessionIdStr));
              
              if (baseDoc.exists() && baseDoc.data().students) {
                  const students = baseDoc.data().students;
                  allStudentData = [...allStudentData, ...students];
                  await saveExamDataIDB(allStudentData);
+                 if (typeof disable_edit_data_tab === 'function') disable_edit_data_tab(false);
+                 if (typeof updateDashboard === 'function') updateDashboard();
                  updateSyncStatus("Restored from Legacy V2!", "success");
                  return;
              }
@@ -2588,7 +2651,9 @@ window.fetchHeavyDataOnDemand = async function(sessionKey) {
                      if (bulkData.examBaseData) {
                          const students = JSON.parse(bulkData.examBaseData);
                          allStudentData = [...allStudentData, ...students];
-                         
+                         await saveExamDataIDB(allStudentData);
+                         if (typeof disable_edit_data_tab === 'function') disable_edit_data_tab(false);
+                         if (typeof updateDashboard === 'function') updateDashboard();
                          updateSyncStatus("Restored from V1 Archive!", "success");
                          return;
                      }
@@ -2597,9 +2662,6 @@ window.fetchHeavyDataOnDemand = async function(sessionKey) {
 
              updateSyncStatus("No Master Data Found in Firebase", "error");
         }
-
-
-
     } catch (e) {
         console.error("Fetch past exam heavy data error:", e);
     }
@@ -3500,6 +3562,7 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
             else mobileDot.className = "md:hidden w-2 h-2 rounded-full bg-yellow-400 mr-1 animate-pulse";
         }
     }
+    window.updateSyncStatus = updateSyncStatus;
     // --- Global var to hold data from the last *report run* ---
     let lastGeneratedRoomData = [];
     let lastGeneratedRoomWiseSummary = []; // Added for Smart Print Manager JSON
@@ -5918,6 +5981,7 @@ if (toggleButton && sidebar) {
         </div>
     `;
     }
+    window.renderExamNameSettings = renderExamNameSettings;
 
     // 2. MODAL CONTROLS
     window.openExamRulesModal = function () {
@@ -18608,84 +18672,126 @@ Are you sure?
     }
     // --- REPLACEMENT FOR findMyCollege ---
     async function findMyCollege(user) {
-        // Run Super Admin Check
-        checkSuperAdminAccess(user);
-        updateLoaderProgress(28, "Locating college workspace...");
-
-        updateSyncStatus("Searching...", "neutral");
-        const { db, collection, query, where, getDocs, doc, getDoc } = window.firebase;
-        const email = user.email;
+        if (!user || window._isFindingCollege) return;
+        window._isFindingCollege = true;
 
         try {
-            // 1. Try to find an EXISTING college where this user is a member
-            const collegesRef = collection(db, "colleges");
-            const q = query(collegesRef, where("allowedUsers", "array-contains", email));
-            const querySnapshot = await getDocs(q);
+            // Run Super Admin Check
+            checkSuperAdminAccess(user);
+            updateLoaderProgress(28, "Locating college workspace...");
 
-            if (!querySnapshot.empty) {
-                // SUCCESS: Found existing college
-                const collegeDoc = querySnapshot.docs[0];
-                currentCollegeId = collegeDoc.id;
-                window.currentCollegeId = collegeDoc.id;
-                localStorage.setItem('my_college_id', collegeDoc.id);
-                console.log("Joined College:", currentCollegeId);
-                updateLoaderProgress(35, "College workspace linked. Connecting to cloud...");
-                syncDataFromCloud(currentCollegeId);
-                document.getElementById('cloud-migration-wrapper')?.classList.remove('hidden');
+            updateSyncStatus("Searching...", "neutral");
+            const { db, collection, query, where, getDocs, doc, getDoc } = window.firebase;
+            const email = user.email || '';
+            const normalizedEmail = email.toLowerCase();
+            const cachedCollegeId = localStorage.getItem('my_college_id');
+            const cachedEmail = (localStorage.getItem('my_college_user_email') || '').toLowerCase();
+            const canUseCachedCollege = Boolean(cachedCollegeId && (!cachedEmail || cachedEmail === normalizedEmail));
 
-            } else {
-                // FAIL: No college found where user is in allowedUsers
-                // 👑 SUPER ADMIN: If colleges exist, open the Super Admin college switcher immediately
-                if (email === SUPER_ADMIN_EMAIL) {
-                    console.log("👑 Super Admin logged in. Checking colleges collection...");
-                    const allCollegesSnap = await getDocs(collegesRef);
-                    if (!allCollegesSnap.empty) {
-                        updateSyncStatus("Super Admin", "success");
-                        const superAdminModal = document.getElementById('super-admin-modal');
-                        if (superAdminModal) superAdminModal.classList.remove('hidden');
-                        loadWhitelist();
-                        loadAllCollegesForAdmin();
-                        updateLoaderProgress(100, "Super Admin Ready");
-                        if (typeof finalizeAppLoad === 'function') finalizeAppLoad();
-                        return;
-                    }
+            // Offline fast-path: never block on Firestore query when device is offline
+            if (!navigator.onLine) {
+                if (canUseCachedCollege) {
+                    currentCollegeId = cachedCollegeId;
+                    window.currentCollegeId = cachedCollegeId;
+                    document.getElementById('cloud-migration-wrapper')?.classList.remove('hidden');
+                    updateHeaderCollegeName();
+                    syncDataFromCloud(currentCollegeId);
+                } else {
+                    updateSyncStatus("Offline Mode", "error");
+                    await loadInitialData();
+                    if (typeof finalizeAppLoad === 'function') await finalizeAppLoad();
                 }
+                return;
+            }
 
-                // 2. CHECK WHITELIST: Is this user allowed to create a NEW college?
-                console.log("Checking whitelist authorization...");
-                const whitelistRef = doc(db, "global", "whitelist");
-                const whitelistSnap = await getDoc(whitelistRef);
+            try {
+                // 1. Try to find an EXISTING college where this user is a member (bounded by 6s timeout)
+                const collegesRef = collection(db, "colleges");
+                const q = query(collegesRef, where("allowedUsers", "array-contains", email));
+                const querySnapshot = await withTimeout(getDocs(q), 6000, "College lookup timed out");
 
-                let isAuthorized = false;
-                if (whitelistSnap.exists()) {
-                    const allowedEmails = whitelistSnap.data().emails || [];
-                    if (allowedEmails.includes(email) || email === SUPER_ADMIN_EMAIL) {
+                if (!querySnapshot.empty) {
+                    // SUCCESS: Found existing college
+                    const collegeDoc = querySnapshot.docs[0];
+                    currentCollegeId = collegeDoc.id;
+                    window.currentCollegeId = collegeDoc.id;
+                    localStorage.setItem('my_college_id', collegeDoc.id);
+                    if (normalizedEmail) localStorage.setItem('my_college_user_email', normalizedEmail);
+                    console.log("Joined College:", currentCollegeId);
+                    updateLoaderProgress(35, "College workspace linked. Connecting to cloud...");
+                    syncDataFromCloud(currentCollegeId);
+                    document.getElementById('cloud-migration-wrapper')?.classList.remove('hidden');
+
+                } else {
+                    // FAIL: No college found where user is in allowedUsers
+                    // 👑 SUPER ADMIN: If colleges exist, open the Super Admin college switcher immediately
+                    if (email === SUPER_ADMIN_EMAIL) {
+                        console.log("👑 Super Admin logged in. Checking colleges collection...");
+                        const allCollegesSnap = await withTimeout(getDocs(collegesRef), 6000, "Super Admin college list timed out");
+                        if (!allCollegesSnap.empty) {
+                            updateSyncStatus("Super Admin", "success");
+                            const superAdminModal = document.getElementById('super-admin-modal');
+                            if (superAdminModal) superAdminModal.classList.remove('hidden');
+                            loadWhitelist();
+                            loadAllCollegesForAdmin();
+                            await loadInitialData();
+                            updateLoaderProgress(100, "Super Admin Ready");
+                            if (typeof finalizeAppLoad === 'function') await finalizeAppLoad();
+                            return;
+                        }
+                    }
+
+                    // 2. CHECK WHITELIST: Is this user allowed to create a NEW college?
+                    console.log("Checking whitelist authorization...");
+                    const whitelistRef = doc(db, "global", "whitelist");
+                    const whitelistSnap = await withTimeout(getDoc(whitelistRef), 6000, "Whitelist lookup timed out");
+
+                    let isAuthorized = false;
+                    if (whitelistSnap.exists()) {
+                        const allowedEmails = whitelistSnap.data().emails || [];
+                        if (allowedEmails.includes(email) || email === SUPER_ADMIN_EMAIL) {
+                            isAuthorized = true;
+                        }
+                    } else if (email === SUPER_ADMIN_EMAIL) {
+                        // Allow Super Admin to create the very first DB
                         isAuthorized = true;
                     }
-                } else if (email === SUPER_ADMIN_EMAIL) {
-                    // Allow Super Admin to create the very first DB
-                    isAuthorized = true;
-                }
 
-                if (isAuthorized) {
-                    if (await UiModal.confirm('Create College Database', "No existing database found for your account, but you are AUTHORIZED.\n\nClick Confirm to create a new College Database.")) {
-                        await createNewCollege(user);
+                    if (isAuthorized) {
+                        if (await UiModal.confirm('Create College Database', "No existing database found for your account, but you are AUTHORIZED.\n\nClick Confirm to create a new College Database.")) {
+                            await createNewCollege(user);
+                        }
+                    } else {
+                        // BLOCKED
+                        await UiModal.alert("⛔ ACCESS DENIED ⛔\n\nYou are not part of any college team, and you are not authorized to create a new database.\n\nPlease contact the Super Admin to get access.");
+                        const { auth, signOut } = window.firebase;
+                        signOut(auth).then(() => location.reload());
                     }
+                }
+            } catch (e) {
+                const isTimeout = e && (e.code === 'timeout' || /timed out/i.test(e.message || ''));
+                if (canUseCachedCollege) {
+                    console.warn("College lookup stalled/failed; falling back to cached college workspace:", cachedCollegeId, e);
+                    currentCollegeId = cachedCollegeId;
+                    window.currentCollegeId = cachedCollegeId;
+                    document.getElementById('cloud-migration-wrapper')?.classList.remove('hidden');
+                    updateHeaderCollegeName();
+                    await loadInitialData();
+                    if (typeof finalizeAppLoad === 'function') await finalizeAppLoad();
+                    updateSyncStatus(isTimeout ? "Cloud Slow (Local)" : "Cloud Error (Local)", "error");
+                    // Continue attempting live sync in the background without trapping the loader
+                    syncDataFromCloud(cachedCollegeId);
                 } else {
-                    // BLOCKED
-                    await UiModal.alert("⛔ ACCESS DENIED ⛔\n\nYou are not part of any college team, and you are not authorized to create a new database.\n\nPlease contact the Super Admin to get access.");
-                    const { auth, signOut } = window.firebase;
-                    signOut(auth).then(() => location.reload());
+                    console.error("Error finding college:", e);
+                    updateSyncStatus(isTimeout ? "Cloud Timeout (Local)" : "Auth Error", "error");
+                    // Guarantee loader is dismissed and local data hydrated even if college lookup fails
+                    await loadInitialData();
+                    if (typeof finalizeAppLoad === 'function') await finalizeAppLoad();
                 }
             }
-                } catch (e) {
-            console.error("Error finding college:", e);
-            updateSyncStatus("Auth Error", "error");
-            // Guarantee loader is dismissed even if college lookup fails
-            await loadInitialData();
-            if (typeof finalizeAppLoad === 'function') finalizeAppLoad();
+        } finally {
+            window._isFindingCollege = false;
         }
-
     }
     // 7. SWITCH COLLEGE (SUPER ADMIN)
     const btnAdminSwitch = document.getElementById('btn-admin-switch-college');
@@ -18701,6 +18807,9 @@ Are you sure?
                 currentCollegeId = newCollegeId;
                 window.currentCollegeId = newCollegeId;
                 localStorage.setItem('my_college_id', newCollegeId);
+                if (currentUser && currentUser.email) {
+                    localStorage.setItem('my_college_user_email', currentUser.email.toLowerCase());
+                }
 
                 // 2. Trigger Sync
                 syncDataFromCloud(newCollegeId);
@@ -20991,79 +21100,102 @@ window.handlePythonExtraction = async function (jsonString) {
 // --- V65: Initial Data Load on Startup (Clean Version) ---
 async function loadInitialData() { 
     // 🛡️ GOVERNANCE: Retain all student records in IDB without automatic eviction.
+    try {
+        console.log("Loading Local Data...");
+        updateHeaderCollegeName();
+        // 1. Load configurations (ALWAYS RUN THESE)
+        if (typeof loadRoomConfig === 'function') loadRoomConfig();
+        if (typeof loadStreamConfig === 'function') loadStreamConfig();
+        if (typeof initCalendar === 'function') initCalendar();
+        if (typeof renderExamNameSettings === 'function') renderExamNameSettings();
+        if (typeof initRemunerationModule === 'function') initRemunerationModule();
 
+        // 2. Check for base student data persistence in IndexedDB
+        const savedData = await loadExamDataIDB().catch(err => {
+            console.warn("loadExamDataIDB warning:", err);
+            return [];
+        });
 
-
-    
+        let knownSessions = [];
         try {
-            console.log("Loading Local Data...");
-            updateHeaderCollegeName(); // <--- ADD THIS LINE HERE
-            // 1. Load configurations (ALWAYS RUN THESE)
-            if (typeof loadRoomConfig === 'function') loadRoomConfig();
-            if (typeof loadStreamConfig === 'function') loadStreamConfig();
-            if (typeof initCalendar === 'function') initCalendar();
+            knownSessions = JSON.parse(localStorage.getItem('examAllKnownSessions') || '[]');
+        } catch (_) { knownSessions = []; }
+        if (!Array.isArray(knownSessions)) knownSessions = [];
 
-            // *** MOVED HERE: Always render Exam Settings, even if no student data exists ***
-            if (typeof renderExamNameSettings === 'function') renderExamNameSettings();
-            // ******************************************************************************
-            if (typeof initRemunerationModule === 'function') initRemunerationModule();
-            // 2. Check for base student data persistence
-            const savedData = await loadExamDataIDB();
-
-    // 2. Check for base student data persistence in IndexedDB
-    if (savedData && savedData.length > 0) {
-        try {
-            // No need to parse JSON, IDB returns the object directly
-            // We create dummy data stores to allow reports to run
-            const qPaperSummary = {};
-            
-            savedData.forEach(student => {
-                const key = `${student.Date}_${student.Time}_${student.Course}`;
-                if (!qPaperSummary[key]) {
-                    qPaperSummary[key] = { 
-                        Date: student.Date, 
-                        Time: student.Time, 
-                        Course: student.Course, 
-                        'Student Count': 0 
-                    };
+        if (knownSessions.length === 0) {
+            try {
+                const localAllots = JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
+                const allotKeys = Object.keys(localAllots || {}).filter(k => Array.isArray(localAllots[k]) && localAllots[k].length > 0);
+                if (allotKeys.length > 0) {
+                    knownSessions = allotKeys;
+                    localStorage.setItem('examAllKnownSessions', JSON.stringify(allotKeys));
                 }
-                qPaperSummary[key]['Student Count']++;
-            });
-            
-            // Update UI Stores
-            jsonDataStore.innerHTML = JSON.stringify(savedData);
-            qPaperDataStore.innerHTML = JSON.stringify(Object.values(qPaperSummary));
-            // --- NEW CRITICAL SYNC ---
-            allStudentData = savedData; // Link to global variable
-            disable_edit_data_tab(false); // Enable the Editor tab
-            updateDashboard(); // Refresh the counts on the home screen
-            // --------------------------
+            } catch (_) {}
+        }
 
-            
-            // Enable UI
+        if (savedData && savedData.length > 0) {
+            try {
+                const qPaperSummary = {};
+                savedData.forEach(student => {
+                    const key = `${student.Date}_${student.Time}_${student.Course}`;
+                    if (!qPaperSummary[key]) {
+                        qPaperSummary[key] = { 
+                            Date: student.Date, 
+                            Time: student.Time, 
+                            Course: student.Course, 
+                            'Student Count': 0 
+                        };
+                    }
+                    qPaperSummary[key]['Student Count']++;
+                });
+                
+                // Update UI Stores
+                if (jsonDataStore) jsonDataStore.innerHTML = JSON.stringify(savedData);
+                if (qPaperDataStore) qPaperDataStore.innerHTML = JSON.stringify(Object.values(qPaperSummary));
+                allStudentData = savedData;
+                disable_edit_data_tab(false);
+                updateDashboard();
+
+                // Enable UI
+                if (typeof disable_all_report_buttons === 'function') disable_all_report_buttons(false);
+                disable_absentee_tab(false);
+                disable_qpcode_tab(false);
+                disable_room_allotment_tab(false);
+                disable_scribe_settings_tab(false);
+                
+                populate_session_dropdown();
+                populate_qp_code_session_dropdown();
+                populate_room_allotment_session_dropdown();
+                loadGlobalScribeList();
+                
+                console.log(`Successfully loaded ${savedData.length} records from IndexedDB.`);
+            } catch (criticalError) {
+                console.error("CRITICAL APP STARTUP ERROR:", criticalError);
+                if (typeof finalizeAppLoad === 'function') finalizeAppLoad();
+            }
+        } else if (knownSessions.length > 0) {
+            // Hydrate session-aware UI from known/allotted sessions so on-demand fetching & tools work
+            disable_edit_data_tab(false);
             if (typeof disable_all_report_buttons === 'function') disable_all_report_buttons(false);
             disable_absentee_tab(false);
             disable_qpcode_tab(false);
             disable_room_allotment_tab(false);
             disable_scribe_settings_tab(false);
-            
+
             populate_session_dropdown();
             populate_qp_code_session_dropdown();
             populate_room_allotment_session_dropdown();
             loadGlobalScribeList();
-            
-            console.log(`Successfully loaded ${savedData.length} records from IndexedDB.`);
-
-            
-        } catch (criticalError) {
-            console.error("CRITICAL APP STARTUP ERROR:", criticalError);
-            if (typeof finalizeAppLoad === 'function') finalizeAppLoad();
+            updateDashboard();
+            console.log(`Hydrated ${knownSessions.length} known sessions from local registry.`);
         }
-    }
     } catch (error) {
         console.error("Startup Logic Error:", error);
+    } finally {
+        window._initialLocalDataLoaded = true;
     }
 }
+window.loadInitialData = loadInitialData;
 
     // ==========================================
     // 💰 REMUNERATION LOGIC (FINAL - B&W + EXAM FILTER)
@@ -30631,6 +30763,7 @@ window.downloadInvigilationListPDF = async function () {
             }
         }
     }
+    window.restoreActiveTab = restoreActiveTab;
 
     // Call it after data is loaded
     restoreActiveTab();

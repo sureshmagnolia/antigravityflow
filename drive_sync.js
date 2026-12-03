@@ -99,35 +99,55 @@ if (typeof IDB_VERSION === 'undefined') {
 }
 
 function openExamDB() {
+    const ensureStores = (db) => {
+        if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+        if (!db.objectStoreNames.contains('scribeVault')) db.createObjectStore('scribeVault');
+        if (!db.objectStoreNames.contains('allotmentVault')) db.createObjectStore('allotmentVault');
+    };
+    const attachCloseOnVersionChange = (db) => {
+        try { db.onversionchange = () => { try { db.close(); } catch (_) {} }; } catch (_) {}
+    };
+    const handleSuccess = (db, resolve, reject) => {
+        if (db.version && (!window.IDB_VERSION || db.version > window.IDB_VERSION)) {
+            window.IDB_VERSION = db.version;
+        }
+        if (!db.objectStoreNames.contains(IDB_STORE) ||
+            !db.objectStoreNames.contains('scribeVault') ||
+            !db.objectStoreNames.contains('allotmentVault')) {
+            const nextVer = (db.version || window.IDB_VERSION || 5) + 1;
+            window.IDB_VERSION = nextVer;
+            db.close();
+            const upReq = indexedDB.open(IDB_NAME, nextVer);
+            upReq.onupgradeneeded = ue => ensureStores(ue.target.result);
+            upReq.onsuccess = ue => {
+                attachCloseOnVersionChange(ue.target.result);
+                resolve(ue.target.result);
+            };
+            upReq.onerror = ue => reject(ue.target.error);
+            upReq.onblocked = () => console.warn('IndexedDB upgrade blocked by another tab.');
+            return;
+        }
+        attachCloseOnVersionChange(db);
+        resolve(db);
+    };
+
     return new Promise((resolve, reject) => {
-        const req = indexedDB.open(IDB_NAME, IDB_VERSION);
-        req.onupgradeneeded = e => {
-            const db = e.target.result;
-            if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
-            if (!db.objectStoreNames.contains('scribeVault')) db.createObjectStore('scribeVault');
-            if (!db.objectStoreNames.contains('allotmentVault')) db.createObjectStore('allotmentVault');
-        };
-        req.onsuccess = e => {
-            const db = e.target.result;
-            if (!db.objectStoreNames.contains(IDB_STORE) || 
-                !db.objectStoreNames.contains('scribeVault') || 
-                !db.objectStoreNames.contains('allotmentVault')) {
-                const nextVer = (db.version || IDB_VERSION) + 1;
-                db.close();
-                const upReq = indexedDB.open(IDB_NAME, nextVer);
-                upReq.onupgradeneeded = ue => {
-                    const udb = ue.target.result;
-                    if (!udb.objectStoreNames.contains(IDB_STORE)) udb.createObjectStore(IDB_STORE);
-                    if (!udb.objectStoreNames.contains('scribeVault')) udb.createObjectStore('scribeVault');
-                    if (!udb.objectStoreNames.contains('allotmentVault')) udb.createObjectStore('allotmentVault');
-                };
-                upReq.onsuccess = ue => resolve(ue.target.result);
-                upReq.onerror = ue => reject(ue.target.error);
+        const targetVer = window.IDB_VERSION || 5;
+        const req = indexedDB.open(IDB_NAME, targetVer);
+        req.onupgradeneeded = e => ensureStores(e.target.result);
+        req.onsuccess = e => handleSuccess(e.target.result, resolve, reject);
+        req.onblocked = () => console.warn('IndexedDB open blocked by another tab.');
+        req.onerror = e => {
+            const err = e.target.error;
+            if (err && err.name === 'VersionError') {
+                const fallbackReq = indexedDB.open(IDB_NAME);
+                fallbackReq.onupgradeneeded = fe => ensureStores(fe.target.result);
+                fallbackReq.onsuccess = fe => handleSuccess(fe.target.result, resolve, reject);
+                fallbackReq.onerror = fe => reject(fe.target.error);
                 return;
             }
-            resolve(db);
+            reject(err);
         };
-        req.onerror = e => reject(e.target.error);
     });
 }
 function loadExamDataIDB() {
