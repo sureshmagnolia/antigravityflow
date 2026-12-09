@@ -199,6 +199,31 @@
         </div>
     </header>
 
+    <!-- ⚠️ CONSPICUOUS TOP BAR FOR FAILED / RETRYING INVIGILATION CLOUD SYNCS -->
+    <div id="invig-sync-banner"
+        class="hidden shrink-0 w-full z-40 relative bg-amber-50 border-b border-amber-300 text-amber-950 shadow-sm transition-colors duration-200"
+        role="region" aria-live="polite">
+        <div id="invig-sync-bar-anim" class="hidden h-1 w-full bg-indigo-100 overflow-hidden relative">
+            <div class="h-full w-1/3 bg-indigo-600 animate-pulse"></div>
+        </div>
+        <div class="max-w-7xl mx-auto px-3 py-1.5 flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2 min-w-0 flex-1">
+                <span id="invig-sync-icon" class="w-6 h-6 rounded-full bg-red-100 text-red-600 flex items-center justify-center shrink-0 text-xs font-bold animate-pulse">!</span>
+                <div class="min-w-0 flex-1">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                        <span id="invig-sync-title" class="text-xs font-extrabold tracking-tight">Cloud Sync Pending — Saved Locally Only</span>
+                        <span id="invig-sync-count" class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-red-600 text-white">1 pending</span>
+                    </div>
+                    <p id="invig-sync-detail" class="text-[11px] font-medium text-amber-900/90 truncate">Check internet connection. Will auto-sync when online or click Retry.</p>
+                </div>
+            </div>
+            <button id="invig-sync-retry-btn" type="button" onclick="if(window.retryPendingInvigSyncs) window.retryPendingInvigSyncs({ manual: true })"
+                class="px-3 py-1 rounded-lg text-xs font-extrabold bg-red-600 hover:bg-red-700 text-white shadow-sm border border-red-700 transition shrink-0 cursor-pointer">
+                Retry Sync
+            </button>
+        </div>
+    </div>
+
     <main class="flex-1 overflow-y-auto p-3 sm:p-4 md:p-6 relative max-w-full overflow-x-hidden">
 
         <div id="view-login" class="absolute inset-0 flex items-center justify-center bg-gray-50 z-50">

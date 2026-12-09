@@ -123,6 +123,384 @@ let isGlobalTargetLocked = true; // <--- NEW
 let currentAdminDate = new Date(); // Tracks the currently viewed month in Admin
 let tempAttendanceBatch = {}; // Stores parsed CSV data grouped by session key
 let isBulkSendingCancelled = false; // <--- NEW FLAG
+
+// =========================================================================
+// ☁️ INVIGILATION CLOUD SYNC GUARD & PERSISTENT RETRY QUEUE
+//   • Preserves Faculty Attendance, Volunteering, Unavailability, & Staff
+//   • Queues offline / interrupted writes in localStorage and auto-retries online
+// =========================================================================
+const invigCloudSyncState = {
+    failedOnce: false,
+    isRetrying: false,
+    retryTimer: null,
+    successTimer: null,
+    slotKeys: new Set(),
+    fullSlotsMode: null, // null | 'FORCE_OVERWRITE' | 'SYSTEM_WIPE'
+    staff: false,
+    deletedStaffEmails: new Set(),
+    advanceUnav: false,
+    advanceUnavDates: new Set(),
+    addAccess: new Set(),
+    removeAccess: new Set(),
+    lastError: ''
+};
+
+function getInvigPendingStorageKey(cid = currentCollegeId) {
+    return cid ? `invigPendingCloudSyncs_${cid}` : null;
+}
+
+function invigHasPendingType(type) {
+    if (type === 'slots') return Boolean(invigCloudSyncState.fullSlotsMode) || invigCloudSyncState.slotKeys.size > 0;
+    if (type === 'staff') return invigCloudSyncState.staff || invigCloudSyncState.deletedStaffEmails.size > 0;
+    if (type === 'advanceUnav') return invigCloudSyncState.advanceUnav || invigCloudSyncState.advanceUnavDates.size > 0;
+    return false;
+}
+
+function invigHasAnyPendingSync() {
+    return (
+        invigHasPendingType('slots') ||
+        invigHasPendingType('staff') ||
+        invigHasPendingType('advanceUnav') ||
+        invigCloudSyncState.addAccess.size > 0 ||
+        invigCloudSyncState.removeAccess.size > 0
+    );
+}
+
+function persistInvigPendingSyncState() {
+    try {
+        const storageKey = getInvigPendingStorageKey();
+        if (!storageKey) return;
+        if (!invigHasAnyPendingSync()) {
+            localStorage.removeItem(storageKey);
+            return;
+        }
+        localStorage.setItem(storageKey, JSON.stringify({
+            lastError: invigCloudSyncState.lastError || '',
+            slotKeys: Array.from(invigCloudSyncState.slotKeys),
+            fullSlotsMode: invigCloudSyncState.fullSlotsMode,
+            staff: Boolean(invigCloudSyncState.staff),
+            deletedStaffEmails: Array.from(invigCloudSyncState.deletedStaffEmails),
+            advanceUnav: Boolean(invigCloudSyncState.advanceUnav),
+            advanceUnavDates: Array.from(invigCloudSyncState.advanceUnavDates),
+            addAccess: Array.from(invigCloudSyncState.addAccess),
+            removeAccess: Array.from(invigCloudSyncState.removeAccess)
+        }));
+    } catch (e) {
+        console.warn('Could not persist invig pending sync state:', e);
+    }
+}
+
+function hydrateInvigPendingSyncState(cid) {
+    invigCloudSyncState.slotKeys.clear();
+    invigCloudSyncState.fullSlotsMode = null;
+    invigCloudSyncState.staff = false;
+    invigCloudSyncState.deletedStaffEmails.clear();
+    invigCloudSyncState.advanceUnav = false;
+    invigCloudSyncState.advanceUnavDates.clear();
+    invigCloudSyncState.addAccess.clear();
+    invigCloudSyncState.removeAccess.clear();
+    invigCloudSyncState.failedOnce = false;
+    invigCloudSyncState.lastError = '';
+
+    const storageKey = getInvigPendingStorageKey(cid);
+    if (!storageKey) {
+        renderInvigSyncBanner('hidden');
+        return;
+    }
+    try {
+        const raw = localStorage.getItem(storageKey);
+        if (raw) {
+            const p = JSON.parse(raw);
+            (p.slotKeys || []).forEach(k => { if (k) invigCloudSyncState.slotKeys.add(k); });
+            invigCloudSyncState.fullSlotsMode = p.fullSlotsMode || null;
+            invigCloudSyncState.staff = Boolean(p.staff);
+            (p.deletedStaffEmails || []).forEach(e => { if (e) invigCloudSyncState.deletedStaffEmails.add(e); });
+            invigCloudSyncState.advanceUnav = Boolean(p.advanceUnav);
+            (p.advanceUnavDates || []).forEach(d => { if (d) invigCloudSyncState.advanceUnavDates.add(d); });
+            (p.addAccess || []).forEach(e => { if (e) invigCloudSyncState.addAccess.add(e); });
+            (p.removeAccess || []).forEach(e => { if (e) invigCloudSyncState.removeAccess.add(e); });
+            invigCloudSyncState.lastError = p.lastError || 'Previous sync did not finish.';
+
+            // Restore local snapshots from localStorage into memory so pending changes are preserved on reload
+            if (invigHasPendingType('slots')) {
+                const sRaw = localStorage.getItem('examInvigilationSlots');
+                if (sRaw) {
+                    const parsedSlots = JSON.parse(sRaw);
+                    if (parsedSlots && Object.keys(parsedSlots).length > 0) invigilationSlots = parsedSlots;
+                }
+            }
+            if (invigHasPendingType('advanceUnav')) {
+                const uRaw = localStorage.getItem('invigAdvanceUnavailability');
+                if (uRaw) advanceUnavailability = JSON.parse(uRaw) || {};
+            }
+            if (invigHasPendingType('staff')) {
+                const stRaw = localStorage.getItem('examStaffData');
+                if (stRaw) {
+                    staffData = JSON.parse(stRaw) || [];
+                    if (typeof refreshStaffMap === 'function') refreshStaffMap();
+                }
+            }
+            if (invigHasAnyPendingSync()) {
+                invigCloudSyncState.failedOnce = true;
+            }
+        }
+    } catch (e) {
+        console.warn('Could not hydrate invig pending sync state:', e);
+    }
+
+    if (invigCloudSyncState.failedOnce && invigHasAnyPendingSync()) {
+        renderInvigSyncBanner('failed');
+        if (navigator.onLine && typeof window.retryPendingInvigSyncs === 'function') {
+            setTimeout(() => window.retryPendingInvigSyncs({ manual: false }), 1000);
+        }
+    } else {
+        renderInvigSyncBanner('hidden');
+    }
+}
+
+function renderInvigSyncBanner(forcedMode = null, customText = null) {
+    const banner = document.getElementById('invig-sync-banner');
+    if (!banner) return;
+    if (invigCloudSyncState.successTimer && forcedMode !== 'success') {
+        clearTimeout(invigCloudSyncState.successTimer);
+        invigCloudSyncState.successTimer = null;
+    }
+
+    let mode = forcedMode;
+    if (!mode) mode = (invigCloudSyncState.failedOnce || invigHasAnyPendingSync()) ? 'failed' : 'hidden';
+    if (mode === 'hidden') {
+        banner.classList.add('hidden');
+        return;
+    }
+
+    const animEl = document.getElementById('invig-sync-bar-anim');
+    const iconEl = document.getElementById('invig-sync-icon');
+    const titleEl = document.getElementById('invig-sync-title');
+    const countEl = document.getElementById('invig-sync-count');
+    const detailEl = document.getElementById('invig-sync-detail');
+    const retryBtn = document.getElementById('invig-sync-retry-btn');
+
+    const parts = [];
+    if (invigCloudSyncState.fullSlotsMode) parts.push('All Slots');
+    else invigCloudSyncState.slotKeys.forEach(k => parts.push(`Slot (${k})`));
+    if (invigHasPendingType('staff')) parts.push('Staff Directory');
+    if (invigHasPendingType('advanceUnav')) parts.push('Advance Leave');
+    if (invigCloudSyncState.addAccess.size > 0 || invigCloudSyncState.removeAccess.size > 0) parts.push('Portal Access');
+
+    if (mode === 'syncing') {
+        banner.className = 'shrink-0 w-full z-40 relative bg-indigo-50 border-b border-indigo-300 text-indigo-950 shadow-sm';
+        if (animEl) animEl.classList.remove('hidden');
+        if (iconEl) { iconEl.className = 'w-6 h-6 rounded-full bg-indigo-100 text-indigo-600 flex items-center justify-center shrink-0 text-xs font-bold animate-spin'; iconEl.textContent = '↻'; }
+        if (titleEl) titleEl.textContent = 'Re-syncing Invigilation Changes to Cloud...';
+        if (countEl) { countEl.textContent = `${Math.max(1, parts.length)} syncing`; countEl.className = 'text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-600 text-white animate-pulse'; }
+        if (detailEl) detailEl.textContent = customText || `Uploading: ${parts.join(', ')}`;
+        if (retryBtn) { retryBtn.disabled = true; retryBtn.textContent = 'Syncing...'; }
+        banner.classList.remove('hidden');
+        return;
+    }
+
+    if (mode === 'success') {
+        banner.className = 'shrink-0 w-full z-40 relative bg-emerald-50 border-b border-emerald-300 text-emerald-950 shadow-sm';
+        if (animEl) animEl.classList.add('hidden');
+        if (iconEl) { iconEl.className = 'w-6 h-6 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center shrink-0 text-xs font-bold'; iconEl.textContent = '✓'; }
+        if (titleEl) titleEl.textContent = 'Invigilation Data Synced to Cloud!';
+        if (countEl) { countEl.textContent = 'Synced'; countEl.className = 'text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-600 text-white'; }
+        if (detailEl) detailEl.textContent = customText || 'All attendance, volunteering, leave & staff updates are saved.';
+        if (retryBtn) retryBtn.classList.add('hidden');
+        banner.classList.remove('hidden');
+        invigCloudSyncState.successTimer = setTimeout(() => {
+            invigCloudSyncState.successTimer = null;
+            if (!invigHasAnyPendingSync()) {
+                banner.classList.add('hidden');
+                if (retryBtn) retryBtn.classList.remove('hidden');
+            }
+        }, 2400);
+        return;
+    }
+
+    banner.className = 'shrink-0 w-full z-40 relative bg-amber-50 border-b border-amber-300 text-amber-950 shadow-sm';
+    if (animEl) animEl.classList.add('hidden');
+    if (iconEl) { iconEl.className = 'w-6 h-6 rounded-full bg-red-100 text-red-600 flex items-center justify-center shrink-0 text-xs font-bold animate-pulse'; iconEl.textContent = '!'; }
+    if (titleEl) titleEl.textContent = navigator.onLine ? 'Cloud Sync Incomplete — Saved Locally Only' : 'No Internet — Saved Locally (Will Auto-Sync)';
+    if (countEl) { countEl.textContent = `${Math.max(1, parts.length)} pending`; countEl.className = 'text-[10px] font-bold px-2 py-0.5 rounded-full bg-red-600 text-white'; }
+    if (detailEl) detailEl.textContent = `Pending: ${parts.join(', ') || 'Updates'} (${invigCloudSyncState.lastError || 'Offline'}).`;
+    if (retryBtn) { retryBtn.classList.remove('hidden'); retryBtn.disabled = false; retryBtn.textContent = 'Retry Sync'; }
+    banner.classList.remove('hidden');
+}
+
+async function invigCloudOp(opOrPromise, stepLabel = 'Cloud update', timeoutMs = 20000) {
+    if (!navigator.onLine) {
+        const err = new Error(`No internet connection during ${stepLabel}.`);
+        err.code = 'CLOUD_OFFLINE';
+        throw err;
+    }
+    let onOffline = null;
+    let timerId = null;
+    const offlinePromise = new Promise((_, reject) => {
+        onOffline = () => reject(Object.assign(new Error(`Connection lost halfway during ${stepLabel}.`), { code: 'CLOUD_CONNECTION_LOST' }));
+        window.addEventListener('offline', onOffline, { once: true });
+    });
+    const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(() => reject(Object.assign(new Error(`Timed out while ${stepLabel}.`), { code: 'CLOUD_TIMEOUT' })), timeoutMs);
+    });
+    const opPromise = (typeof opOrPromise === 'function') ? Promise.resolve().then(() => opOrPromise()) : Promise.resolve(opOrPromise);
+    try {
+        const res = await Promise.race([opPromise, offlinePromise, timeoutPromise]);
+        if (!navigator.onLine) throw Object.assign(new Error(`Connection lost during ${stepLabel}.`), { code: 'CLOUD_CONNECTION_LOST' });
+        return res;
+    } finally {
+        if (timerId) clearTimeout(timerId);
+        if (onOffline) window.removeEventListener('offline', onOffline);
+    }
+}
+
+function getDeletedStaffSet() {
+    try {
+        const raw = JSON.parse(localStorage.getItem('examDeletedStaff') || '[]');
+        return new Set((Array.isArray(raw) ? raw : []).map(e => String(e || '').trim().toLowerCase()).filter(Boolean));
+    } catch (_) {
+        return new Set();
+    }
+}
+
+function recordDeletedStaffEmail(email) {
+    const clean = String(email || '').trim().toLowerCase();
+    if (!clean) return;
+    const s = getDeletedStaffSet();
+    s.add(clean);
+    try { localStorage.setItem('examDeletedStaff', JSON.stringify(Array.from(s))); } catch (_) {}
+}
+
+function clearDeletedStaffEmail(email) {
+    const clean = String(email || '').trim().toLowerCase();
+    if (!clean) return;
+    const s = getDeletedStaffSet();
+    if (s.delete(clean)) {
+        try { localStorage.setItem('examDeletedStaff', JSON.stringify(Array.from(s))); } catch (_) {}
+    }
+}
+
+function invigSlotHasPeople(slot) {
+    if (!slot || typeof slot !== 'object') return false;
+    return (
+        (Array.isArray(slot.assigned) && slot.assigned.length > 0) ||
+        (Array.isArray(slot.unavailable) && slot.unavailable.length > 0) ||
+        (Array.isArray(slot.attendance) && slot.attendance.length > 0) ||
+        (Array.isArray(slot.exchangeRequests) && slot.exchangeRequests.length > 0) ||
+        (Array.isArray(slot.replaced) && slot.replaced.length > 0) ||
+        Boolean(slot.supervision && (slot.supervision.cs || slot.supervision.sas))
+    );
+}
+
+function invigMergePeopleIntoSlot(targetSlot, cloudSlot) {
+    const out = { ...(targetSlot || {}) };
+    if (!cloudSlot || typeof cloudSlot !== 'object') return out;
+    out.assigned = [...new Set([...(out.assigned || []), ...(cloudSlot.assigned || [])])];
+    if (cloudSlot.assignmentMeta || out.assignmentMeta) {
+        out.assignmentMeta = { ...(cloudSlot.assignmentMeta || {}), ...(out.assignmentMeta || {}) };
+    }
+    const lUnav = Array.isArray(out.unavailable) ? out.unavailable : [];
+    const cUnav = Array.isArray(cloudSlot.unavailable) ? cloudSlot.unavailable : [];
+    const uniqueUnavEmails = [...new Set([
+        ...lUnav.map(u => typeof u === 'string' ? u : u?.email),
+        ...cUnav.map(u => typeof u === 'string' ? u : u?.email)
+    ].filter(Boolean))];
+    out.unavailable = uniqueUnavEmails.map(email => {
+        const cObj = cUnav.find(u => (typeof u === 'string' ? u : u?.email) === email);
+        const lObj = lUnav.find(u => (typeof u === 'string' ? u : u?.email) === email);
+        return (typeof cObj === 'object' && cObj) || (typeof lObj === 'object' && lObj) || cObj || lObj || email;
+    });
+    if ((out.attendance && out.attendance.length > 0) || (cloudSlot.attendance && cloudSlot.attendance.length > 0)) {
+        out.attendance = [...new Set([...(out.attendance || []), ...(cloudSlot.attendance || [])])];
+    }
+    out.exchangeRequests = [...new Set([...(out.exchangeRequests || []), ...(cloudSlot.exchangeRequests || [])])];
+    if (Array.isArray(out.replaced) || Array.isArray(cloudSlot.replaced)) {
+        const seenRep = new Set();
+        out.replaced = [...(cloudSlot.replaced || []), ...(out.replaced || [])].filter(item => {
+            const sig = JSON.stringify(item);
+            if (seenRep.has(sig)) return false;
+            seenRep.add(sig);
+            return true;
+        });
+    }
+    if (cloudSlot.supervision || out.supervision) {
+        out.supervision = { ...(cloudSlot.supervision || {}), ...(out.supervision || {}) };
+    }
+    if (cloudSlot.allocationLog && !out.allocationLog) out.allocationLog = cloudSlot.allocationLog;
+    if (cloudSlot.isAdminLocked && out.isAdminLocked === undefined) out.isAdminLocked = true;
+    return out;
+}
+
+window.retryPendingInvigSyncs = async function({ manual = false } = {}) {
+    if (!currentCollegeId || !navigator.onLine) {
+        if (manual) await UiModal.alert('⚠️ No internet connection. Invigilation changes remain safely saved locally and will sync automatically when online.');
+        return false;
+    }
+    if (invigCloudSyncState.isRetrying || !invigHasAnyPendingSync()) return true;
+    invigCloudSyncState.isRetrying = true;
+    renderInvigSyncBanner('syncing');
+    try {
+        const addList = Array.from(invigCloudSyncState.addAccess);
+        for (const em of addList) {
+            await addStaffAccess(em, { fromRetry: true });
+            invigCloudSyncState.addAccess.delete(em);
+            persistInvigPendingSyncState();
+        }
+        const remList = Array.from(invigCloudSyncState.removeAccess);
+        for (const em of remList) {
+            await removeStaffAccess(em, { fromRetry: true });
+            invigCloudSyncState.removeAccess.delete(em);
+            persistInvigPendingSyncState();
+        }
+        if (invigHasPendingType('staff')) {
+            const delEmails = Array.from(invigCloudSyncState.deletedStaffEmails);
+            const ok = await syncStaffToCloud(delEmails.length === 1 ? delEmails[0] : null, { fromRetry: true });
+            if (!ok) throw new Error(invigCloudSyncState.lastError || 'Staff sync retry failed.');
+            invigCloudSyncState.staff = false;
+            invigCloudSyncState.deletedStaffEmails.clear();
+            persistInvigPendingSyncState();
+        }
+        if (invigHasPendingType('advanceUnav')) {
+            const dates = Array.from(invigCloudSyncState.advanceUnavDates);
+            const ok = await saveAdvanceUnavailability(dates.length === 1 ? dates[0] : null, { fromRetry: true });
+            if (!ok) throw new Error(invigCloudSyncState.lastError || 'Advance leave sync retry failed.');
+            invigCloudSyncState.advanceUnav = false;
+            invigCloudSyncState.advanceUnavDates.clear();
+            persistInvigPendingSyncState();
+        }
+        if (invigCloudSyncState.fullSlotsMode) {
+            const mode = invigCloudSyncState.fullSlotsMode;
+            const ok = await syncSlotsToCloud(mode, { fromRetry: true });
+            if (!ok) throw new Error(invigCloudSyncState.lastError || 'Slot batch sync retry failed.');
+            invigCloudSyncState.fullSlotsMode = null;
+            invigCloudSyncState.slotKeys.clear();
+            persistInvigPendingSyncState();
+        } else if (invigCloudSyncState.slotKeys.size > 0) {
+            const keys = Array.from(invigCloudSyncState.slotKeys);
+            for (const k of keys) {
+                const ok = await syncSlotsToCloud(k, { fromRetry: true });
+                if (!ok) throw new Error(invigCloudSyncState.lastError || `Slot (${k}) retry failed.`);
+                invigCloudSyncState.slotKeys.delete(k);
+                persistInvigPendingSyncState();
+            }
+        }
+        invigCloudSyncState.failedOnce = false;
+        invigCloudSyncState.lastError = '';
+        persistInvigPendingSyncState();
+        renderInvigSyncBanner('success');
+        return true;
+    } catch (e) {
+        console.error('Invigilation retry sync error:', e);
+        invigCloudSyncState.failedOnce = true;
+        invigCloudSyncState.lastError = e.message || String(e);
+        persistInvigPendingSyncState();
+        renderInvigSyncBanner('failed');
+        if (manual) await UiModal.alert(`⚠️ Retry Failed: ${invigCloudSyncState.lastError}`);
+        return false;
+    } finally {
+        invigCloudSyncState.isRetrying = false;
+    }
+};
 let lastManualRanking = []; // Stores the scoring snapshot for the open modal
 let currentEmailQueue = []; // Stores the list for bulk sending
 let vacationStart = "";
@@ -372,6 +750,7 @@ function initializeSession(id, adminStatus, roleName) {
     console.log(`✅ Initializing Session: ${id} as ${roleName}`);
     currentCollegeId = id;
     isAdmin = adminStatus;
+    hydrateInvigPendingSyncState(id);
 
     // Show Super Admin Switch College button if logged in as Super Admin
     if (currentUser && currentUser.email === SUPER_ADMIN_EMAIL) {
@@ -478,6 +857,12 @@ function setupLiveSync(collegeId, mode) {
               return;
           }
 
+          // 🛡️ [PENDING UPLOAD GUARD]: Do not clobber local slots still waiting for failed Cloud sync retry
+          if (invigHasPendingType('slots')) {
+              console.warn("🛡️ Listener Guard: Pending local slot sync active; preserving local slot edits.");
+              return;
+          }
+
           if (newKeyCount > 0) {
               invigilationSlots = newSlots;
               localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots));
@@ -507,7 +892,11 @@ function setupLiveSync(collegeId, mode) {
                     }
                 });
             });
-            advanceUnavailability = rawUnavail;
+            if (!invigHasPendingType('advanceUnav')) {
+                advanceUnavailability = rawUnavail;
+            } else {
+                console.warn("🛡️ Listener Guard: Preserving pending local advance unavailability until retry finishes.");
+            }
 
             // 🚀 AUTO-MIGRATION CHECK
             if (mode === 'admin') {                // 1. Check Legacy Root Field
@@ -553,7 +942,17 @@ function setupLiveSync(collegeId, mode) {
         console.log("👥 Staff List: Using Live Listener (Admin Mode)");
         staffUnsubscribe = onSnapshot(staffRef, (docSnap) => {
             if (docSnap.exists()) {
+                if (invigHasPendingType('staff')) {
+                    console.warn("🛡️ Listener Guard: Preserving pending local staff edits until retry finishes.");
+                    return;
+                }
                 const data = docSnap.data();
+                if (Array.isArray(data.deletedStaffEmails)) {
+                    try {
+                        const mergedDeleted = new Set([...getDeletedStaffSet(), ...data.deletedStaffEmails.map(e => String(e || '').trim().toLowerCase()).filter(Boolean)]);
+                        localStorage.setItem('examDeletedStaff', JSON.stringify(Array.from(mergedDeleted)));
+                    } catch (_) {}
+                }
                 staffData = JSON.parse(data.examStaffData || '[]');
                 refreshStaffMap();
                 localStorage.setItem('examStaffData', data.examStaffData || '[]');
@@ -568,6 +967,7 @@ function setupLiveSync(collegeId, mode) {
         console.log("👥 Staff List: Using Fetch Once (Staff Mode)");
         getDoc(staffRef).then((docSnap) => {
             if (docSnap.exists()) {
+                if (invigHasPendingType('staff')) return;
                 const data = docSnap.data();
                 staffData = JSON.parse(data.examStaffData || '[]');
                 refreshStaffMap();
@@ -601,27 +1001,27 @@ function setupLiveSync(collegeId, mode) {
         if (!snap.empty) {
             console.log("📡 Staff Portal: Session Data Updated Live.");
 
-            // 🔄 SYNC INCOMING DATA TO LOCAL STORAGE (Crucial Link)
+            // 🔄 SYNC INCOMING DATA (Never overwrite app.js's 10-session localStorage allotmentVault window!)
+            window._invigSessionRooms = window._invigSessionRooms || {};
+            let pendingSessionSet = new Set();
+            try {
+                const pendRaw = JSON.parse(localStorage.getItem('examPendingCloudSyncs') || '{}');
+                (pendRaw.sessions || []).forEach(p => { if (p?.sessionKey) pendingSessionSet.add(p.sessionKey); });
+            } catch (_) {}
+
             snap.docs.forEach(doc => {
                 const data = doc.data();
                 const sKey = `${data.date} | ${data.time}`;
-                
-                // Update Local Invigilator Mapping
-                const allInvig = JSON.parse(localStorage.getItem('examInvigilatorMapping') || '{}');
-                allInvig[sKey] = data.invigilatorMapping || {};
-                localStorage.setItem('examInvigilatorMapping', JSON.stringify(allInvig));
-                
-                  // Update Local Room Allotment (For Capacity/Stats)
-                  const allRooms = JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
-                  allRooms[sKey] = data.roomAllotment || [];
-                  localStorage.setItem('examRoomAllotment', JSON.stringify(allRooms));
 
-                  // 🛡️ [SYNC] Update Scribe Allotments for Staffing Ratios
-                  const allScribes = JSON.parse(localStorage.getItem('examScribeAllotment') || '{}');
-                  if (data.scribeAllotment) {
-                      allScribes[sKey] = data.scribeAllotment;
-                      localStorage.setItem('examScribeAllotment', JSON.stringify(allScribes));
-                  }
+                // Update Local Invigilator Mapping unless ExamFlow tab has an unsaved pending sync for this session
+                if (!pendingSessionSet.has(sKey)) {
+                    const allInvig = JSON.parse(localStorage.getItem('examInvigilatorMapping') || '{}');
+                    allInvig[sKey] = data.invigilatorMapping || {};
+                    localStorage.setItem('examInvigilatorMapping', JSON.stringify(allInvig));
+                }
+
+                // Retain room counts strictly in invigilation memory without bypassing ExamFlow's 10-session cap
+                window._invigSessionRooms[sKey] = data.roomAllotment || [];
             });
 
             if (isAdmin) {
@@ -650,6 +1050,9 @@ document.addEventListener("visibilitychange", () => {
     } else {
         console.log("👀 Tab active. Resuming live Invigilation sync...");
         if (typeof currentCollegeId !== 'undefined' && currentCollegeId && typeof currentUser !== 'undefined' && currentUser) {
+            if (navigator.onLine && invigHasAnyPendingSync() && !invigCloudSyncState.isRetrying) {
+                window.retryPendingInvigSyncs({ manual: false });
+            }
             setupLiveSync(currentCollegeId, typeof isAdmin !== 'undefined' && isAdmin ? 'admin' : 'staff');
         }
     }
@@ -2781,9 +3184,13 @@ async function switchToStaffView() {
 }
 
 
-window.syncSlotsToCloud = async function syncSlotsToCloud(affectedKey = null) {
+window.syncSlotsToCloud = async function syncSlotsToCloud(affectedKey = null, options = {}) {
     updateSyncStatus("Saving...", "neutral");
     try {
+        try {
+            localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots || {}));
+        } catch (_) {}
+
         const localSlots = invigilationSlots;
 
         function getShardId(key) {
@@ -2798,37 +3205,31 @@ window.syncSlotsToCloud = async function syncSlotsToCloud(affectedKey = null) {
         }
 
         if (affectedKey && affectedKey !== "FORCE_OVERWRITE" && affectedKey !== "SYSTEM_WIPE") {
-            // --- OPTIMIZED SURGICAL SHARD UPDATE ---
+            // --- OPTIMIZED SURGICAL SHARD UPDATE (Network-Guarded) ---
             const batch = writeBatch(db);
             const shardId = getShardId(affectedKey);
             const shardRef = doc(db, "colleges", currentCollegeId, "slots_daily", shardId);
-            
-            // 🛡️ [SURGICAL PROTECTION]: Fetch the current cloud state for this shard.
-            // We only want to update the 'affectedKey' and leave everything else UNTOUCHED.
-            const cloudSnap = await getDoc(shardRef);
+
+            // 🛡️ [SURGICAL PROTECTION]: Fetch current cloud shard and update ONLY 'affectedKey'
+            const cloudSnap = await invigCloudOp(getDoc(shardRef), `reading slot shard (${shardId})`, 20000);
             const shardData = cloudSnap.exists() ? JSON.parse(cloudSnap.data().data || '{}') : {};
 
-            // Update ONLY the affected key in the cloud's copy
             if (localSlots[affectedKey]) {
                 shardData[affectedKey] = localSlots[affectedKey];
             } else {
-                // If the key is missing from localSlots, it means we intend to DELETE it
                 delete shardData[affectedKey];
             }
 
-            // Write back the merged shard data
             if (Object.keys(shardData).length > 0) {
                 batch.set(shardRef, { data: JSON.stringify(shardData), lastUpdated: serverTimestamp() });
             } else {
                 batch.delete(shardRef);
             }
-            await batch.commit();
+            await invigCloudOp(batch.commit(), `saving slot (${affectedKey})`, 20000);
         } else {
-            // --- FULL SYNC OR BATCH UPDATE ---
-            
-            // 1. Fetch existing shards to analyze current database size
+            // --- FULL SYNC OR BATCH UPDATE (Network-Guarded + People Preservation) ---
             const shardsColRef = collection(db, "colleges", currentCollegeId, "slots_daily");
-            const existingShardsSnap = await getDocs(shardsColRef);
+            const existingShardsSnap = await invigCloudOp(getDocs(shardsColRef), 'reading daily slot shards', 25000);
             const existingShardIds = new Set();
             existingShardsSnap.forEach(s => existingShardIds.add(s.id));
 
@@ -2837,15 +3238,11 @@ window.syncSlotsToCloud = async function syncSlotsToCloud(affectedKey = null) {
             const cloudShardCount = existingShardIds.size;
 
             if (affectedKey !== "FORCE_OVERWRITE" && affectedKey !== "SYSTEM_WIPE") {
-                // Rule A: Never wipe if local is completely empty.
                 if (localKeyCount === 0 && cloudShardCount > 0) {
                     console.error("🛑 CRITICAL: Local slots are empty but cloud has data. Sync Blocked to prevent wipe.");
                     updateSyncStatus("Sync Blocked", "error");
                     return false;
                 }
-
-                // Rule B: Safety Check for significant data loss (Local has < 50% of existing shards)
-                // This protects against cases where only one month of data loaded into memory.
                 if (cloudShardCount > 5 && localKeyCount < (cloudShardCount / 2)) {
                     console.error(`🛑 CRITICAL: Partial Data Detected! Local has ${localKeyCount} keys, but Cloud has ${cloudShardCount} shards. Sync Blocked.`);
                     updateSyncStatus("Partial Load Blocked", "error");
@@ -2865,71 +3262,58 @@ window.syncSlotsToCloud = async function syncSlotsToCloud(affectedKey = null) {
             const existingShardsMap = {};
             existingShardsSnap.forEach(s => existingShardsMap[s.id] = s.data().data);
 
-            // 2. Update or Clear all shards
             const allShardIdsSet = new Set([...existingShardIds, ...Object.keys(shards)]);
             const allShardIdsArray = Array.from(allShardIdsSet);
             const CHUNK_SIZE = 450;
-            
+
             for (let i = 0; i < allShardIdsArray.length; i += CHUNK_SIZE) {
                 const chunkBatch = writeBatch(db);
                 const chunk = allShardIdsArray.slice(i, i + CHUNK_SIZE);
-                
+
                 chunk.forEach(sid => {
-                const shardRef = doc(db, "colleges", currentCollegeId, "slots_daily", sid);
-                const shardData = shards[sid] || {};
-                
-                // 🛡️ [PEOPLE PRESERVATION MERGE]
-                const rawCloud = existingShardsMap[sid];
-                if (rawCloud && affectedKey !== "SYSTEM_WIPE") {
-                    const cloudMap = JSON.parse(rawCloud);
-                    Object.keys(cloudMap).forEach(key => {
-                        const cSlot = cloudMap[key];
-                        if (shardData[key]) {
-                            // A. Existing Slot: Preserve assignments, unavailability, and requests
-                            const lAssigned = shardData[key].assigned || [];
-                            const cAssigned = cSlot.assigned || [];
-                            shardData[key].assigned = [...new Set([...lAssigned, ...cAssigned])];
+                    const shardRef = doc(db, "colleges", currentCollegeId, "slots_daily", sid);
+                    const shardData = shards[sid] || {};
 
-                            const lUnav = (shardData[key].unavailable || []).map(u => typeof u === 'string' ? u : u.email);
-                            const cUnav = (cSlot.unavailable || []).map(u => typeof u === 'string' ? u : u.email);
-                            const uniqueUnav = [...new Set([...lUnav, ...cUnav])];
-                            shardData[key].unavailable = uniqueUnav.map(email => {
-                                const cObj = (cSlot.unavailable || []).find(u => (typeof u === 'string' ? u : u.email) === email);
-                                const lObj = (shardData[key].unavailable || []).find(u => (typeof u === 'string' ? u : u.email) === email);
-                                return cObj || lObj || email;
-                            });
-
-                            shardData[key].exchangeRequests = [...new Set([...(shardData[key].exchangeRequests || []), ...(cSlot.exchangeRequests || [])])];
-                            if (cSlot.allocationLog && !shardData[key].allocationLog) shardData[key].allocationLog = cSlot.allocationLog;
-                        } else {
-                            // B. Missing Slot: Resurrect if it contains people data (Ghosting)
-                            const hasPeople = (cSlot.assigned && cSlot.assigned.length > 0) || 
-                                              (cSlot.unavailable && cSlot.unavailable.length > 0) ||
-                                              (cSlot.exchangeRequests && cSlot.exchangeRequests.length > 0);
-                            
-                            if (hasPeople) {
+                    // 🛡️ [PEOPLE PRESERVATION MERGE]: Protects Attendance, Volunteers, Unavailability, Exchanges, Supervision & Ghosts
+                    const rawCloud = existingShardsMap[sid];
+                    if (rawCloud && affectedKey !== "SYSTEM_WIPE") {
+                        const cloudMap = JSON.parse(rawCloud);
+                        Object.keys(cloudMap).forEach(key => {
+                            const cSlot = cloudMap[key];
+                            if (shardData[key]) {
+                                shardData[key] = invigMergePeopleIntoSlot(shardData[key], cSlot);
+                            } else if (invigSlotHasPeople(cSlot)) {
                                 shardData[key] = { ...cSlot, required: 0, studentCount: 0, isGhost: true };
                             }
-                        }
-                    });
-                }
-
-                if (Object.keys(shardData).length > 0) {
-                    chunkBatch.set(shardRef, { data: JSON.stringify(shardData), lastUpdated: serverTimestamp() });
-                } else {
-                    // 🛡️ [PROTECTED DELETE]: Only delete future shards if FORCE_OVERWRITE is set.
-                    // This prevents accidental pruning of upcoming slots.
-                    const todayStr = getIsoDateLocal();
-                    if (sid < todayStr || affectedKey === "FORCE_OVERWRITE" || affectedKey === "SYSTEM_WIPE") {
-                        chunkBatch.delete(shardRef);
-                    } else {
-                        console.warn(`🛡️ Protected Shard: Skipping deletion of future empty shard: ${sid}`);
+                        });
                     }
-                }
+
+                    if (Object.keys(shardData).length > 0) {
+                        chunkBatch.set(shardRef, { data: JSON.stringify(shardData), lastUpdated: serverTimestamp() });
+                    } else {
+                        const todayStr = getIsoDateLocal();
+                        if (sid < todayStr || affectedKey === "FORCE_OVERWRITE" || affectedKey === "SYSTEM_WIPE") {
+                            chunkBatch.delete(shardRef);
+                        } else {
+                            console.warn(`🛡️ Protected Shard: Skipping deletion of future empty shard: ${sid}`);
+                        }
+                    }
                 });
-                
-                await chunkBatch.commit();
+
+                await invigCloudOp(chunkBatch.commit(), 'saving daily slot batch', 25000);
             }
+        }
+
+        if (!options.fromRetry) {
+            if (affectedKey && affectedKey !== "FORCE_OVERWRITE" && affectedKey !== "SYSTEM_WIPE") {
+                invigCloudSyncState.slotKeys.delete(affectedKey);
+            } else {
+                invigCloudSyncState.fullSlotsMode = null;
+                invigCloudSyncState.slotKeys.clear();
+            }
+            if (!invigHasAnyPendingSync()) invigCloudSyncState.failedOnce = false;
+            persistInvigPendingSyncState();
+            renderInvigSyncBanner();
         }
         updateSyncStatus("Synced", "success");
         if (typeof window.triggerReactiveDriveSync === 'function') window.triggerReactiveDriveSync();
@@ -2937,6 +3321,19 @@ window.syncSlotsToCloud = async function syncSlotsToCloud(affectedKey = null) {
     } catch (e) {
         console.error("Slot Sync Failed:", e);
         updateSyncStatus("Save Failed", "error");
+        const wasFirstFail = !invigCloudSyncState.failedOnce;
+        invigCloudSyncState.failedOnce = true;
+        invigCloudSyncState.lastError = e.message || 'Cloud sync error';
+        if (affectedKey && affectedKey !== "FORCE_OVERWRITE" && affectedKey !== "SYSTEM_WIPE") {
+            invigCloudSyncState.slotKeys.add(affectedKey);
+        } else {
+            invigCloudSyncState.fullSlotsMode = (affectedKey === "SYSTEM_WIPE") ? "SYSTEM_WIPE" : "FORCE_OVERWRITE";
+        }
+        persistInvigPendingSyncState();
+        renderInvigSyncBanner('failed');
+        if (!options.fromRetry && wasFirstFail && typeof UiModal !== 'undefined') {
+            UiModal.alert(`⚠️ Saved locally only — Cloud sync failed:\n${invigCloudSyncState.lastError}\n\nYour volunteering / attendance / slot change is safe on this device and will auto-sync when internet returns.`);
+        }
         return false;
     }
 }
@@ -2988,49 +3385,121 @@ async function migrateOldSlotsData(collegeId, oldData, fromMonthlyShards = false
     }
 }
 
-async function syncStaffToCloud(affectedEmail = null) { // FIX: Added parameter
+async function syncStaffToCloud(affectedEmail = null, options = {}) { // FIX: Tracks explicit deletions & email edits cleanly
     updateSyncStatus("Saving...", "neutral");
     try {
+        try {
+            localStorage.setItem('examStaffData', JSON.stringify(staffData || []));
+        } catch (_) {}
+
+        if (affectedEmail) recordDeletedStaffEmail(affectedEmail);
+
         const ref = doc(db, "colleges", currentCollegeId, "system_data", "staff");
-        const cloudSnap = await getDoc(ref);
-        const cloudStaff = cloudSnap.exists() ? JSON.parse(cloudSnap.data().examStaffData || '[]') : [];
-        
-        // 🛡️ SMART MERGE: Preserve Cloud Additions while saving local count changes
+        const cloudSnap = await invigCloudOp(getDoc(ref), 'reading staff directory', 20000);
+        const cloudData = cloudSnap.exists() ? (cloudSnap.data() || {}) : {};
+        const cloudStaff = cloudData.examStaffData ? JSON.parse(cloudData.examStaffData || '[]') : [];
+
+        // Deleted emails set = explicit deletions recorded locally or on Cloud, minus anyone currently active in local staffData
+        const activeLocalEmails = new Set(staffData.map(ls => String(ls?.email || '').trim().toLowerCase()).filter(Boolean));
+        const deletedSet = getDeletedStaffSet();
+        if (Array.isArray(cloudData.deletedStaffEmails)) {
+            cloudData.deletedStaffEmails.forEach(e => {
+                const clean = String(e || '').trim().toLowerCase();
+                if (clean && !activeLocalEmails.has(clean)) deletedSet.add(clean);
+            });
+        }
+        activeLocalEmails.forEach(e => deletedSet.delete(e));
+        if (affectedEmail) deletedSet.add(String(affectedEmail).trim().toLowerCase());
+        try { localStorage.setItem('examDeletedStaff', JSON.stringify(Array.from(deletedSet))); } catch (_) {}
+
+        // 🛡️ SMART MERGE: Preserve Cloud Additions (except explicit deletions) while saving local changes
         const mergedStaff = [...staffData];
         cloudStaff.forEach(cs => {
-            if (cs.email === affectedEmail) return; // AUTHORITATIVE FIX: Skip adding the email we intentionally deleted
-
-            if (!mergedStaff.find(ls => ls.email === cs.email)) {
+            const cEmail = String(cs?.email || '').trim().toLowerCase();
+            if (!cEmail || deletedSet.has(cEmail)) return;
+            if (!mergedStaff.find(ls => String(ls?.email || '').trim().toLowerCase() === cEmail)) {
                 mergedStaff.push(cs);
             }
         });
 
-        await setDoc(ref, { 
-            examStaffData: JSON.stringify(mergedStaff) 
-        }, { merge: true });
-        
+        await invigCloudOp(
+            setDoc(ref, {
+                examStaffData: JSON.stringify(mergedStaff),
+                deletedStaffEmails: Array.from(deletedSet)
+            }, { merge: true }),
+            'saving staff directory',
+            20000
+        );
+
+        if (!options.fromRetry) {
+            invigCloudSyncState.staff = false;
+            invigCloudSyncState.deletedStaffEmails.clear();
+            if (!invigHasAnyPendingSync()) invigCloudSyncState.failedOnce = false;
+            persistInvigPendingSyncState();
+            renderInvigSyncBanner();
+        }
         updateSyncStatus("Synced", "success");
         if (typeof window.triggerReactiveDriveSync === 'function') window.triggerReactiveDriveSync();
+        return true;
     } catch (e) {
         console.error(e);
         updateSyncStatus("Save Failed", "error");
+        const wasFirstFail = !invigCloudSyncState.failedOnce;
+        invigCloudSyncState.failedOnce = true;
+        invigCloudSyncState.lastError = e.message || 'Staff sync error';
+        invigCloudSyncState.staff = true;
+        if (affectedEmail) invigCloudSyncState.deletedStaffEmails.add(affectedEmail);
+        persistInvigPendingSyncState();
+        renderInvigSyncBanner('failed');
+        if (!options.fromRetry && wasFirstFail && typeof UiModal !== 'undefined') {
+            UiModal.alert(`⚠️ Staff update saved locally only:\n${invigCloudSyncState.lastError}\n\nIt will automatically sync once internet returns.`);
+        }
+        return false;
     }
 }
 
 // --- NEW: ADD STAFF ACCESS (SEPARATE FIELD) ---
-async function addStaffAccess(email) {
+async function addStaffAccess(email, options = {}) {
+    clearDeletedStaffEmail(email);
     try {
         const ref = doc(db, "colleges", currentCollegeId);
-        // Add to 'staffAccessList' instead of 'allowedUsers'
-        await updateDoc(ref, { staffAccessList: arrayUnion(email) });
-    } catch (e) { console.error(e); }
+        await invigCloudOp(updateDoc(ref, { staffAccessList: arrayUnion(email) }), `granting portal access (${email})`, 15000);
+        if (!options.fromRetry) {
+            invigCloudSyncState.addAccess.delete(email);
+            invigCloudSyncState.removeAccess.delete(email);
+            persistInvigPendingSyncState();
+        }
+    } catch (e) {
+        console.error(e);
+        invigCloudSyncState.addAccess.add(email);
+        invigCloudSyncState.removeAccess.delete(email);
+        invigCloudSyncState.failedOnce = true;
+        invigCloudSyncState.lastError = e.message || 'Access sync failed';
+        persistInvigPendingSyncState();
+        renderInvigSyncBanner('failed');
+        if (options.fromRetry) throw e;
+    }
 }
 
-async function removeStaffAccess(email) {
+async function removeStaffAccess(email, options = {}) {
     try {
         const ref = doc(db, "colleges", currentCollegeId);
-        await updateDoc(ref, { staffAccessList: arrayRemove(email) });
-    } catch (e) { console.error(e); }
+        await invigCloudOp(updateDoc(ref, { staffAccessList: arrayRemove(email) }), `revoking portal access (${email})`, 15000);
+        if (!options.fromRetry) {
+            invigCloudSyncState.removeAccess.delete(email);
+            invigCloudSyncState.addAccess.delete(email);
+            persistInvigPendingSyncState();
+        }
+    } catch (e) {
+        console.error(e);
+        invigCloudSyncState.removeAccess.add(email);
+        invigCloudSyncState.addAccess.delete(email);
+        invigCloudSyncState.failedOnce = true;
+        invigCloudSyncState.lastError = e.message || 'Access revoke failed';
+        persistInvigPendingSyncState();
+        renderInvigSyncBanner('failed');
+        if (options.fromRetry) throw e;
+    }
 }
 // --- NEW: MANUAL SLOT ADDITION ---
 
@@ -3138,11 +3607,15 @@ window.deleteSlot = async function (key) {
 
 // --- MISSING HELPER FUNCTIONS ---
 
-async function saveAdvanceUnavailability(affectedDate = null) { // FIX: Added parameter
+async function saveAdvanceUnavailability(affectedDate = null, options = {}) { // Network-guarded advance leave sync
     updateSyncStatus("Saving...", "neutral");
     try {
+        try {
+            localStorage.setItem('invigAdvanceUnavailability', JSON.stringify(advanceUnavailability || {}));
+        } catch (_) {}
+
         const ref = doc(db, "colleges", currentCollegeId, "system_data", "slots");
-        const cloudSnap = await getDoc(ref);
+        const cloudSnap = await invigCloudOp(getDoc(ref), 'reading advance unavailability', 20000);
         const cloudUnav = cloudSnap.exists() ? JSON.parse(cloudSnap.data().invigAdvanceUnavailability || '{}') : {};
         
         if (affectedDate === "FORCE_OVERWRITE") {
@@ -3168,15 +3641,39 @@ async function saveAdvanceUnavailability(affectedDate = null) { // FIX: Added pa
                 });
             }
         });
-        } // <--- CLOSE THE ELSE BLOCK HERE
+        }
 
-        await setDoc(ref, { 
-            invigAdvanceUnavailability: JSON.stringify(advanceUnavailability) 
-        }, { merge: true });
+        await invigCloudOp(
+            setDoc(ref, { invigAdvanceUnavailability: JSON.stringify(advanceUnavailability) }, { merge: true }),
+            'saving advance unavailability',
+            20000
+        );
+        if (!options.fromRetry) {
+            if (affectedDate && affectedDate !== "FORCE_OVERWRITE") invigCloudSyncState.advanceUnavDates.delete(affectedDate);
+            else {
+                invigCloudSyncState.advanceUnav = false;
+                invigCloudSyncState.advanceUnavDates.clear();
+            }
+            if (!invigHasAnyPendingSync()) invigCloudSyncState.failedOnce = false;
+            persistInvigPendingSyncState();
+            renderInvigSyncBanner();
+        }
         updateSyncStatus("Synced", "success");
+        return true;
     } catch (e) {
         console.error("Save Error:", e);
         updateSyncStatus("Save Failed", "error");
+        const wasFirstFail = !invigCloudSyncState.failedOnce;
+        invigCloudSyncState.failedOnce = true;
+        invigCloudSyncState.lastError = e.message || 'Unavailability sync error';
+        invigCloudSyncState.advanceUnav = true;
+        if (affectedDate) invigCloudSyncState.advanceUnavDates.add(affectedDate);
+        persistInvigPendingSyncState();
+        renderInvigSyncBanner('failed');
+        if (!options.fromRetry && wasFirstFail && typeof UiModal !== 'undefined') {
+            UiModal.alert(`⚠️ Unavailability / Leave saved locally only:\n${invigCloudSyncState.lastError}\n\nIt will automatically sync once internet returns.`);
+        }
+        return false;
     }
 }
 // Function to toggle the "Details" box in the unavailability modal
@@ -3955,6 +4452,7 @@ window.saveNewStaff = async function () {
         saveBtn.innerText = "Saving...";
     }
 
+    let migratedOldEmail = null;
     try {
         if (isEditMode) {
             // --- UPDATE EXISTING STAFF ---
@@ -3969,6 +4467,9 @@ window.saveNewStaff = async function () {
                 if (!await UiModal.confirm(`Change email from ${oldEmail} to ${email}?\n\nThis will update their system access AND migrate all their past records.`)) {
                     throw new Error("Cancelled by user.");
                 }
+                migratedOldEmail = oldEmail;
+                recordDeletedStaffEmail(oldEmail);
+                clearDeletedStaffEmail(email);
 
                 await removeStaffAccess(oldEmail);
                 await addStaffAccess(email);
@@ -4031,6 +4532,7 @@ window.saveNewStaff = async function () {
             };
             
             // 1. Update Permissions First
+            clearDeletedStaffEmail(email);
             await addStaffAccess(email);
             
             // 2. Update Local Data
@@ -4038,8 +4540,8 @@ window.saveNewStaff = async function () {
             logActivity("New Staff Added", `Admin added new staff: ${name} (${email}).`);
         }
 
-        // --- CRITICAL FIX: SYNC BEFORE CLOSING ---
-        await syncStaffToCloud(); 
+        // --- CRITICAL FIX: SYNC BEFORE CLOSING (Pass oldEmail on email change so union merge doesn't resurrect duplicate!) ---
+        await syncStaffToCloud(migratedOldEmail); 
         
         // --- UI Updates ---
         window.closeModal('add-staff-modal');
@@ -4133,6 +4635,7 @@ window.reactivateStaff = async function (index) {
 
     if (await UiModal.confirm(`Reactivate ${staff.name}?\n\nThey will be able to log in to the portal again and will be included in duty assignments.`)) {
         delete staff.status; // Remove 'archived' status
+        clearDeletedStaffEmail(staff.email);
         logActivity("Staff Reactivated", `Admin reactivated staff member: ${staff.name} (${staff.email}).`);
         await syncStaffToCloud();
         await addStaffAccess(staff.email); // Restore login access
@@ -7577,6 +8080,7 @@ document.getElementById('btn-staff-merge').addEventListener('click', async () =>
         return;
     }
 
+    tempUniqueStaff.forEach(s => { if (s?.email) clearDeletedStaffEmail(s.email); });
     staffData = [...staffData, ...tempUniqueStaff];
     await syncStaffToCloud();
 
@@ -7595,6 +8099,7 @@ document.getElementById('btn-staff-merge').addEventListener('click', async () =>
 document.getElementById('btn-staff-replace').addEventListener('click', async () => {
     if (await UiModal.confirm("⚠️ WARNING: This will DELETE all existing staff data and replace it with the CSV data.\n\nAre you sure?")) {
         staffData = tempStaffData;
+        staffData.forEach(s => { if (s?.email) clearDeletedStaffEmail(s.email); });
         await syncStaffToCloud();
 
         // *** FIX: Grant Access to New List ***
@@ -8372,9 +8877,27 @@ window.restoreInvigilationCloudData = async function(rawBackup, mode, showPrompt
                     changed = true;
                 }
 
-                // 4. Merge duty exchanges
+                // 4. Merge duty exchanges, attendance, supervision & replacements
                 if (source.exchangeRequests && source.exchangeRequests.length > 0) {
                     target.exchangeRequests = [...new Set([...(target.exchangeRequests || []), ...source.exchangeRequests])];
+                    changed = true;
+                }
+                if (source.attendance && source.attendance.length > 0) {
+                    target.attendance = [...new Set([...(target.attendance || []), ...source.attendance])];
+                    changed = true;
+                }
+                if (source.supervision || target.supervision) {
+                    target.supervision = { ...(source.supervision || {}), ...(target.supervision || {}) };
+                    changed = true;
+                }
+                if (Array.isArray(source.replaced) && source.replaced.length > 0) {
+                    const seenRep = new Set();
+                    target.replaced = [...(source.replaced || []), ...(target.replaced || [])].filter(item => {
+                        const sig = JSON.stringify(item);
+                        if (seenRep.has(sig)) return false;
+                        seenRep.add(sig);
+                        return true;
+                    });
                     changed = true;
                 }
 
@@ -9801,7 +10324,9 @@ function downloadVectorPDF() {
 // Network Listeners
 window.addEventListener('online', () => {
     updateSyncStatus("Back Online", "success");
-    // Optional: Trigger a re-fetch if needed, or just let Firestore reconnect automatically
+    if (typeof window.retryPendingInvigSyncs === 'function' && invigHasAnyPendingSync()) {
+        setTimeout(() => window.retryPendingInvigSyncs({ manual: false }), 800);
+    }
 });
 
 window.addEventListener('offline', () => {

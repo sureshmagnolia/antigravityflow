@@ -302,17 +302,27 @@
             if (lsCache && lsCache.timestamp > serverUpdated) {
                 studentRecord = lsCache.data;
             } else {
-                const sSnap = await getDoc(doc(db, 'public_seating', docId));
-                if (sSnap.exists()) {
-                    const fullDoc = sSnap.data();
-                    const allStudents = (fullDoc && fullDoc.students) ? fullDoc.students : {};
-                    studentRecord = allStudents[regNo] || null;
-                    try {
-                        localStorage.setItem(LS_KEY, JSON.stringify({
-                            timestamp: Date.now(),
-                            data: studentRecord
-                        }));
-                    } catch(e) {}
+                try {
+                    const sSnap = await getDoc(doc(db, 'public_seating', docId));
+                    if (sSnap.exists()) {
+                        const fullDoc = sSnap.data();
+                        const allStudents = (fullDoc && fullDoc.students) ? fullDoc.students : {};
+                        studentRecord = allStudents[regNo] || null;
+                        try {
+                            localStorage.setItem(LS_KEY, JSON.stringify({
+                                timestamp: Date.now(),
+                                data: studentRecord
+                            }));
+                        } catch(e) {}
+                    }
+                } catch (fetchErr) {
+                    console.warn("Session seating fetch failed:", fetchErr);
+                    if (lsCache && lsCache.data !== undefined) {
+                        studentRecord = lsCache.data;
+                    } else {
+                        statusEl.innerHTML = `<span class="text-amber-700 font-semibold">⚠️ Unable to reach server. Please check your internet connection and tap Find again.</span>`;
+                        return;
+                    }
                 }
             }
 

@@ -1403,21 +1403,40 @@ window.startHistoricalMigration = async function() {
 
                 
                 // Path: historical_sessions/COLLEGE_ID/DD.MM.YYYY.json
-                const fileRef = ref(storage, `historical_sessions/${currentCollegeId}/${dateKey}.json`);
+                const cid = window.currentCollegeId || (typeof currentCollegeId !== 'undefined' ? currentCollegeId : null);
+                if (!cid) throw new Error("Firebase College ID not found. Please log in first.");
+                const fileRef = ref(storage, `historical_sessions/${cid}/${dateKey}.json`);
 
                 let finalChunkData = chunkData; // Default: use incoming data as-is (OVERWRITE)
 
                 if (isMergeCloud) {
-                    // MERGE: Try to fetch existing cloud chunk and deduplicate
+                    // MERGE: Fetch existing cloud chunk and handle both object-format datePackage and legacy array format
                     try {
                         const { getDownloadURL } = window.firebase;
                         const url = await getDownloadURL(fileRef);
                         const existing = await fetch(url).then(r => r.json());
                         const getKey = r => `${r.Date || ''}|${r.Time || ''}|${getRegNo(r)}`.toUpperCase();
-                        const existingKeys = new Set(existing.map(getKey));
+                        const existingStudents = Array.isArray(existing) ? existing : (Array.isArray(existing?.students) ? existing.students : []);
+                        const existingKeys = new Set(existingStudents.map(getKey));
                         const incoming = groupedByDate[dateKey];
                         const newOnly = incoming.filter(r => !existingKeys.has(getKey(r)));
-                        finalChunkData = JSON.stringify([...existing, ...newOnly]);
+                        const mergedStudents = [...existingStudents, ...newOnly];
+
+                        if (Array.isArray(existing)) {
+                            finalChunkData = JSON.stringify({
+                                ...datePackage,
+                                students: mergedStudents
+                            });
+                        } else {
+                            finalChunkData = JSON.stringify({
+                                students:           mergedStudents,
+                                roomAllotment:      { ...(existing.roomAllotment || {}), ...(datePackage.roomAllotment || {}) },
+                                scribeAllotment:    { ...(existing.scribeAllotment || {}), ...(datePackage.scribeAllotment || {}) },
+                                invigilatorMapping: { ...(existing.invigilatorMapping || {}), ...(datePackage.invigilatorMapping || {}) },
+                                qpCodes:            { ...(existing.qpCodes || {}), ...(datePackage.qpCodes || {}) },
+                                absentees:          { ...(existing.absentees || {}), ...(datePackage.absentees || {}) }
+                            });
+                        }
                     } catch (fetchErr) {
                         // No existing chunk found — first upload, proceed normally
                         finalChunkData = chunkData;
@@ -1487,10 +1506,37 @@ window.archiveAllToCloud = async function() {
 
     if (!await UiModal.confirm("Archive Past Sessions", `Found ${uniqueDates.length} past session date(s) in your local database.\n\nThis will upload them all to Firebase Storage as cold archive.\n\nProceed?`)) return;
 
-    // Load aux data from localStorage
-    const rawRoomAllotment      = JSON.parse(localStorage.getItem('examAllotmentData') || '{}');
-    const rawInvigMapping       = JSON.parse(localStorage.getItem('examInvigilatorMapping') || '{}');
-    const rawScribeAllotment    = JSON.parse(localStorage.getItem('examScribeAllotmentV2') || '{}');
+    // Load aux data from Two-Tier Storage (LocalStorage + IndexedDB Vault for pruned sessions; fallback to legacy keys only if empty)
+    let rawRoomAllotment = {};
+    if (typeof window.getFullRoomAllotments === 'function') {
+        rawRoomAllotment = await window.getFullRoomAllotments('all').catch(() => ({})) || {};
+    } else {
+        rawRoomAllotment = JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
+    }
+    if (Object.keys(rawRoomAllotment).length === 0) {
+        rawRoomAllotment = JSON.parse(localStorage.getItem('examAllotmentData') || '{}');
+    }
+    const rawInvigMapping = JSON.parse(localStorage.getItem('examInvigilatorMapping') || '{}');
+    let rawScribeAllotment = JSON.parse(localStorage.getItem('examScribeAllotment') || '{}');
+    if (Object.keys(rawScribeAllotment).length === 0) {
+        rawScribeAllotment = JSON.parse(localStorage.getItem('examScribeAllotmentV2') || '{}');
+    }
+    // Hydrate any past-session scribes archived in scribeVault IDB
+    if (typeof window.getScribeAllotmentIDB === 'function') {
+        const pastSessionKeys = new Set(
+            allStudents
+                .filter(s => s.Date && s.Time && groupedByDate[s.Date.trim()])
+                .map(s => `${s.Date.trim()} | ${s.Time.trim()}`)
+        );
+        for (const sk of pastSessionKeys) {
+            if (!rawScribeAllotment[sk]) {
+                const vaultedScribe = await window.getScribeAllotmentIDB(sk).catch(() => null);
+                if (vaultedScribe && Object.keys(vaultedScribe).length > 0) {
+                    rawScribeAllotment[sk] = vaultedScribe;
+                }
+            }
+        }
+    }
     const rawQPCodes            = JSON.parse(localStorage.getItem('examQPCodes') || '{}');
     const rawAbsentees          = JSON.parse(localStorage.getItem('examAbsenteeList') || '{}');
 

@@ -1790,11 +1790,20 @@ window.recalcInvigSlots = async function () {
     });
 
     try {
-        // 🛡️ CRITICAL: Force fetch latest slots from cloud BEFORE recalculating
-        // to prevent erasing existing teacher willingness data if local memory is empty.
+        // 🛡️ CRITICAL: Fetch latest daily slot shards from Cloud BEFORE recalculating
+        // so existing volunteering, attendance, and unavailability data are never overwritten.
+        if (isFirebaseCloudUser() && typeof window.fetchSlotsData === 'function') {
+            if (!navigator.onLine) {
+                await UiModal.alert('⚠️ Offline: Cannot recalculate invigilation slots safely without fetching latest Cloud duties & attendance first.');
+                return;
+            }
+            const fetchedSlots = await window.fetchSlotsData();
+            if (!fetchedSlots) {
+                await UiModal.alert('⚠️ Cloud Fetch Failed: Could not retrieve latest daily slot shards from Cloud. Aborted to protect existing Faculty Attendance & Volunteering.');
+                return;
+            }
+        }
 
-        // 🛡️ V2 ARCHITECTURE SHIELD: 
-        // app.js doesn't natively fetch daily shards. If local memory is empty, abort to prevent a wipe.
         const currentSlots = JSON.parse(localStorage.getItem('examInvigilationSlots') || '{}');
         if (Object.keys(currentSlots).length === 0) {
             await UiModal.alert('⚠️ SAFETY ABORT: Your local slot cache is empty. \n\nPlease open the "Staff & Invigilation" tab briefly to allow the system to fully sync the cloud database shards before recalculating slots.');
@@ -1805,8 +1814,8 @@ window.recalcInvigSlots = async function () {
 
         if (changed) {
             if (typeof syncDataToCloud === 'function') {
-                // FIX: Recalculation should be authoritative for all slots
-                await syncDataToCloud('slots', "FORCE_OVERWRITE"); 
+                // Authoritative requirement recalc with full People Preservation merge into slots_daily
+                await syncDataToCloud('slots', "FORCE_OVERWRITE");
             }
             await UiModal.alert('✅ Invigilation slots recalculated and pushed to the Invigilation Portal.\n\nScribe students are now correctly counted in slot requirements.');
         } else {
@@ -1985,6 +1994,10 @@ window.recalcInvigSlots = async function () {
                     if (currentCollegeData.lastUploadEvent && currentCollegeData.lastUploadEvent > localUploadEvent) {
                         if (typeof UiModal !== 'undefined') {
                             setTimeout(async () => {
+                                const latestLocalUpload = localStorage.getItem('lastUploadEvent') || "";
+                                if (!window._isAppFinalized || !(currentCollegeData.lastUploadEvent > latestLocalUpload)) {
+                                    return; // Startup fetch already downloaded this upload
+                                }
                                 const doReplace = await UiModal.confirm(
                                     "📡 New Master Data Detected",
                                     "New Master Data was uploaded from another session. The data in the cloud is new.\n\nClick [OK] to REPLACE your local data with the new cloud data.\nClick [Cancel] to simply MERGE it with your existing local data."
@@ -2122,6 +2135,61 @@ window.recalcInvigSlots = async function () {
             if (snap.exists()) syncLocal(snap.data());
         };
 
+        // 🛡️ V3 SESSION OPS FETCHER: Fetches fresh absentees/QP/allotment/mapping for a single active session (1 read)
+        window.fetchSessionOpsForSession = async (sessionKey) => {
+            if (!sessionKey || sessionKey === 'all' || !window.firebase || !navigator.onLine) return;
+            const cid = collegeId || getActiveCollegeId();
+            if (!cid) return;
+            if (typeof hasPendingCloudSessionSync === 'function' && hasPendingCloudSessionSync(sessionKey)) return;
+            if (sessionKey === currentSessionKey && (hasUnsavedAllotment || hasUnsavedScribes)) return;
+
+            try {
+                const { getDoc, doc } = window.firebase;
+                const sessionId = generateSessionId(sessionKey);
+                const snap = await getDoc(doc(db, 'colleges', cid, 'sessions', sessionId));
+                if (!snap.exists()) return;
+                const s = snap.data() || {};
+
+                if (s.qpCodes) {
+                    const m = JSON.parse(localStorage.getItem('examQPCodes') || '{}');
+                    m[sessionKey] = s.qpCodes;
+                    localStorage.setItem('examQPCodes', JSON.stringify(m));
+                    if (typeof qpCodeMap !== 'undefined') qpCodeMap[sessionKey] = s.qpCodes;
+                }
+                if (s.absentees) {
+                    const m = JSON.parse(localStorage.getItem('examAbsenteeList') || '{}');
+                    m[sessionKey] = s.absentees;
+                    localStorage.setItem('examAbsenteeList', JSON.stringify(m));
+                }
+                if (s.scribeAllotment) {
+                    const m = JSON.parse(localStorage.getItem('examScribeAllotment') || '{}');
+                    m[sessionKey] = s.scribeAllotment;
+                    localStorage.setItem('examScribeAllotment', JSON.stringify(m));
+                }
+                if (s.invigilatorMapping) {
+                    const m = JSON.parse(localStorage.getItem('examInvigilatorMapping') || '{}');
+                    m[sessionKey] = s.invigilatorMapping;
+                    localStorage.setItem('examInvigilatorMapping', JSON.stringify(m));
+                }
+                if (s.roomAllotment) {
+                    const m = JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
+                    m[sessionKey] = s.roomAllotment;
+                    safeSetItem('examRoomAllotment', JSON.stringify(m));
+                    if (typeof window.saveRoomAllotmentIDB === 'function') {
+                        await window.saveRoomAllotmentIDB(sessionKey, s.roomAllotment).catch(() => {});
+                    }
+                    if (typeof initTwoTierStorageShield === 'function') {
+                        await initTwoTierStorageShield();
+                    }
+                }
+                if (typeof sessionSelect !== 'undefined' && sessionSelect && sessionSelect.value === sessionKey && typeof populateCourseDropdown === 'function') {
+                    populateCourseDropdown(sessionKey);
+                }
+            } catch (err) {
+                console.warn('fetchSessionOpsForSession warning:', err);
+            }
+        };
+
           // 4. ALLOCATION (Scribes/Rooms) - On-Demand Fetcher
           window.fetchAllocationData = async () => {
               const { getDoc, doc } = window.firebase;
@@ -2138,7 +2206,7 @@ window.recalcInvigSlots = async function () {
 
 // 🛡️ [AUDIT FIX] Configuration and assignments are fully awaited in preflight before UI load
         // 7. FETCH HEAVY DATA (HYBRID V2/V1 STRATEGY)
-                const fetchHeavyData = async () => {
+                const fetchHeavyData = async (options = {}) => {
             console.log("☁️ Fetching Data (Hybrid Mode)...");
 
             // --- 🏠 SCR5 PATTERN: LOAD LOCAL DATA IMMEDIATELY ---
@@ -2239,11 +2307,7 @@ window.recalcInvigSlots = async function () {
                 }
 
                 // --- 📡 COST SAVER: Modular Session Fetch (One-Time Execution) ---
-                    // 🛡️ [CACHE SHIELD]: If a restore just happened, force fetch from SERVER to bypass stale local cache.
-                    const isRestoring = localStorage.getItem('pendingDriveRestoreSync') === 'true';
-                    const fetchOptions = isRestoring ? { source: 'server' } : {};
-                    
-                    if (isRestoring) console.log("🛡️ [Cache Shield]: Bypassing Firestore Cache for integrity...");
+                    const fetchOptions = {};
                     updateLoaderProgress(78, "Syncing modular session allotments & rooms...");
                     const sessionSnap = await cloudOpWithNetworkGuard(
                         getDocs(sessionsRef, fetchOptions),
@@ -2339,7 +2403,7 @@ window.recalcInvigSlots = async function () {
 
                         const allKnownKeys = Array.from(sessionSnap.docs.map(d => {
                             const sd = d.data(); return `${sd.date} | ${sd.time}`;
-                        }));
+                        })).filter(sk => !localTombstones[sk]);
                         localStorage.setItem('examAllKnownSessions', JSON.stringify(allKnownKeys));
 
                         // --- HISTORICAL META STORE (Enables past date dropdown) ---
@@ -2347,6 +2411,7 @@ window.recalcInvigSlots = async function () {
                         sessionSnap.forEach(docSnap => {
                             const sd = docSnap.data();
                             const sk = `${sd.date} | ${sd.time}`;
+                            if (localTombstones[sk]) return;
                             if (sd.meta) allHistoricalMeta[sk] = {
                                 studentCount: sd.meta.studentCount || 0,
                                 normalCount: sd.meta.normalCount || 0,
@@ -2434,9 +2499,12 @@ window.recalcInvigSlots = async function () {
                         if (typeof disable_room_allotment_tab === 'function') disable_room_allotment_tab(false);
                         if (typeof disable_all_report_buttons === 'function') disable_all_report_buttons(false);
 
-                        // 2. Store Metadata (Safe Sets)
+                        // 2. Store Metadata (Safe Sets + immediate Vault Tiering for >10 sessions)
                         if (cloudMetaFound) {
                             safeSetItem('examRoomAllotment', JSON.stringify(allAllotments));
+                            if (typeof initTwoTierStorageShield === 'function') {
+                                await initTwoTierStorageShield();
+                            }
                             safeSetItem('examQPCodes', JSON.stringify(allQPCodes));
                             safeSetItem('examAbsenteeList', JSON.stringify(allAbsentees));
                             
@@ -2528,6 +2596,14 @@ window.recalcInvigSlots = async function () {
             } catch (err) {
                 console.error("Hybrid fetch error:", err);
                 updateSyncStatus("Error", "error");
+                if (isFirebaseCloudUser()) {
+                    recordPendingCloudSync({
+                        downloadMetadata: true,
+                        errorReason: formatCloudSyncErrorReason(err)
+                    });
+                    cloudSyncState.failedOnce = true;
+                }
+                if (options && options.throwOnError) throw err;
             }
 
 // Final UI Load — guaranteed to run
@@ -2555,8 +2631,28 @@ loadInitialData();
             return JSON.parse(localStorage.getItem('examDeletedSessions') || '{}');
         };
 
+        window.refreshCloudStartupSync = async ({ reportStep = null, throwOnError = false } = {}) => {
+            reportStep?.("Refreshing configuration, rosters, and sessions from Cloud...", 35);
+            const preflightTasks = [
+                typeof fetchSettingsData === 'function' ? fetchSettingsData() : Promise.resolve(),
+                typeof fetchAllocationData === 'function' ? fetchAllocationData() : Promise.resolve(),
+                typeof fetchStaffData === 'function' ? fetchStaffData() : Promise.resolve(),
+                typeof fetchSlotsData === 'function' ? fetchSlotsData() : Promise.resolve(),
+                typeof loadGlobalScribeList === 'function' ? loadGlobalScribeList() : Promise.resolve(),
+                typeof fetchTombstoneData === 'function' ? fetchTombstoneData() : Promise.resolve()
+            ];
+            if (throwOnError) {
+                await cloudOpWithNetworkGuard(Promise.all(preflightTasks), 'refreshing Cloud settings & rosters', 25000);
+            } else {
+                await Promise.all(preflightTasks);
+            }
+            reportStep?.("Synchronizing exam sessions from Cloud...", 70);
+            await fetchHeavyData({ throwOnError });
+        };
+
        (async () => {
         updateLoaderProgress(48, "Syncing staff & invigilation rosters...");
+        let startupFailed = false;
         try {
             await Promise.all([
                 typeof fetchSettingsData === 'function' ? fetchSettingsData() : Promise.resolve(),
@@ -2568,42 +2664,53 @@ loadInitialData();
             ]);
         } catch (e) {
             console.warn("Pre-flight data sync error:", e);
+            startupFailed = true;
+            if (isFirebaseCloudUser()) {
+                recordPendingCloudSync({
+                    downloadMetadata: true,
+                    errorReason: formatCloudSyncErrorReason(e)
+                });
+                cloudSyncState.failedOnce = true;
+            }
         }
         updateLoaderProgress(60, "Verifying student database cache...");
         await fetchHeavyData();
+        if (startupFailed && isFirebaseCloudUser()) {
+            updateSyncStatus("Offline / Cached Mode", "error");
+        }
         if (typeof finalizeAppLoad === 'function') await finalizeAppLoad();
-        
-          // --- NEW: Automatic Cloud Healing (Full V2 Reconstruction) ---
-        if (window.currentCollegeId && navigator.onLine) {
-            const students = await loadExamDataIDB() || [];
-            const needsRestoreSync = localStorage.getItem('pendingDriveRestoreSync') === 'true';
 
-            if (students.length > 0 && needsRestoreSync) {
-                console.log("🚀 Automatic Full Sync Triggered: Rebuilding Firebase Modular Sessions...");
-                
-                (async () => {
-                    // 1. Push Master Students silently in background
-                    await syncDataToCloud('baseData', null, { silent: true });
-                    
-                    // 2. Identify and Push All Restored Sessions
-                    const sessionKeys = new Set(students.map(s => `${s.Date} | ${s.Time}`));
-                    console.log(`🔄 Rebuilding ${sessionKeys.size} sessions in modular format...`);
-                    
-                    let i = 0;
-                    for (const skey of sessionKeys) {
-                        i++;
-                        updateSyncStatus(`Syncing Session ${i}/${sessionKeys.size}...`, "neutral");
-                        await syncSessionToCloud(skey, false, { silent: true });
+        // --- Automatic Cloud Healing (Guarded V2 Reconstruction) ---
+        if (window.currentCollegeId && localStorage.getItem('pendingDriveRestoreSync') === 'true') {
+            const students = await loadExamDataIDB() || [];
+            if (students.length > 0) {
+                console.log("🚀 Guarded Restore Rebuild Triggered: Syncing restored database & sessions...");
+                const sessionKeys = Array.from(new Set(students.map(s => `${s.Date} | ${s.Time}`)));
+                const rebuildRes = await runTrackedCloudSync({
+                    title: 'Finishing Restored Cloud Rebuild...',
+                    detail: `Uploading student database and ${sessionKeys.length} restored session(s) to Cloud.`,
+                    pendingSections: ['baseData'],
+                    pendingSessions: sessionKeys.map(sk => ({ sessionKey: sk, skipStaffSync: false, publicSeating: true }))
+                }, async (reportStep) => {
+                    reportStep('Uploading restored master database...', 20);
+                    await syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
+                    for (let i = 0; i < sessionKeys.length; i++) {
+                        const skey = sessionKeys[i];
+                        const pct = 25 + Math.round(((i + 1) / Math.max(1, sessionKeys.length)) * 70);
+                        reportStep(`Syncing restored session ${i + 1}/${sessionKeys.length}: ${skey}...`, pct);
+                        await syncSessionToCloud(skey, false, { silent: true, throwOnError: true, reportStep });
                     }
-                    
                     localStorage.setItem('lastBaseDataSync', new Date().toISOString());
                     localStorage.removeItem('pendingDriveRestoreSync');
                     updateSyncStatus("Cloud Rebuild Complete!", "success");
-                    console.log("✅ Firebase is now fully synchronized with Restored Data.");
-                })();
+                });
+                if (!rebuildRes || !rebuildRes.ok) {
+                    console.warn("⚠️ Guarded restore rebuild paused; pending retry bar active.");
+                }
+            } else {
+                localStorage.removeItem('pendingDriveRestoreSync');
             }
         }
-
     })();
 }
 
@@ -2802,33 +2909,26 @@ window.fetchHeavyDataOnDemand = async function(sessionKey, options = {}) {
         });
     };
 
-// 🛡️ UNIVERSAL CASCADING PURGE: Purges session across Browser, Firebase Cloud, and Google Drive
-window.cascadeDeleteSession = async function(sessionKey, skipIndexUpdate = false) {
-    if (!sessionKey) return;
+// 🛡️ UNIVERSAL CASCADING PURGE: Purges exam session across Browser, Firebase Cloud, and Student Portal (NEVER touches Invigilation Slots/Attendance/Volunteering)
+window.cascadeDeleteSession = async function(sessionKey, skipIndexUpdate = false, options = {}) {
+    if (!sessionKey) return { ok: true, skipped: true };
     console.log(`🗑️ [Cascade Delete]: Executing universal purge for "${sessionKey}"...`);
 
-    // 1. TOMBSTONE REGISTRATION (Prevents any future resurrection from cloud, vault, or drive)
+    // 1. LOCAL TOMBSTONE REGISTRATION (Prevents resurrection from Cloud, Vault, or Drive)
+    let tombstones = {};
     try {
-        const tombstones = JSON.parse(localStorage.getItem('examDeletedSessions') || '{}');
+        tombstones = JSON.parse(localStorage.getItem('examDeletedSessions') || '{}');
         tombstones[sessionKey] = {
             deletedAt: Date.now(),
             deletedBy: (currentUser && currentUser.email) || localStorage.getItem('last_user_email') || 'admin',
             reason: 'explicit_deletion'
         };
         localStorage.setItem('examDeletedSessions', JSON.stringify(tombstones));
-
-        // Sync tombstone to cloud
-        const cid = window.currentCollegeId || (typeof currentCollegeId !== 'undefined' ? currentCollegeId : null) || localStorage.getItem('my_college_id');
-        if (cid && window.firebase && navigator.onLine) {
-            const { doc, setDoc } = window.firebase;
-            const tombRef = doc(window.firebase.db, 'colleges', cid, 'system_data', 'tombstones');
-            await setDoc(tombRef, { tombstones }, { merge: true }).catch(err => console.warn("Tombstone cloud sync warning:", err));
-        }
     } catch(err) {
         console.warn("Tombstone registration warning:", err);
     }
 
-    // 2. LOCAL BROWSER PURGE (LocalStorage & IndexedDB)
+    // 2. LOCAL BROWSER PURGE (LocalStorage & IndexedDB — Invigilation Slots intentionally preserved!)
     try {
         // A. Purge IndexedDB Allotment Vault
         if (typeof window.deleteRoomAllotmentIDB === 'function') {
@@ -2858,12 +2958,12 @@ window.cascadeDeleteSession = async function(sessionKey, skipIndexUpdate = false
             await saveExamDataIDB(allStudentData, true);
         }
 
-        // D. Purge from LocalStorage JSON dictionaries
+        // D. Purge from LocalStorage JSON dictionaries (Leave 'examInvigilationSlots' untouched!)
         const skClean = sessionKey.replace(/\s+/g, ' ').trim();
         const skNoSpace = sessionKey.replace(/\s*\|\s*/g, '|').trim();
         const skWithSpace = skNoSpace.replace('|', ' | ');
 
-        ['examRoomAllotment', 'examScribeAllotment', 'examAbsenteeList', 'examQPCodes', 'examInvigilatorMapping', 'examHistoricalMeta', 'examInvigilationSlots'].forEach(k => {
+        ['examRoomAllotment', 'examScribeAllotment', 'examAbsenteeList', 'examQPCodes', 'examInvigilatorMapping', 'examHistoricalMeta', 'examLocalSessionHashes'].forEach(k => {
             try {
                 const m = JSON.parse(localStorage.getItem(k) || '{}');
                 if (m) {
@@ -2886,54 +2986,115 @@ window.cascadeDeleteSession = async function(sessionKey, skipIndexUpdate = false
         console.warn("Local cascade purge warning:", err);
     }
 
-    // 3. FIREBASE CLOUD PURGE (Firestore & Storage)
-    const cid = window.currentCollegeId || (typeof currentCollegeId !== 'undefined' ? currentCollegeId : null) || localStorage.getItem('my_college_id');
-    if (cid && window.firebase && navigator.onLine) {
-        try {
-            const { db, doc, deleteDoc, getDoc, setDoc, storage, ref, deleteObject } = window.firebase;
-            const sessionId = generateSessionId(sessionKey);
+    // 3. FIREBASE CLOUD PURGE (Network-guarded + Pending Retry Queue)
+    const runCloudPurge = async (reportStep = null) => {
+        const cid = getActiveCollegeId();
+        if (!cid || !window.firebase) return { ok: true, skipped: true };
+        const { db, doc, deleteDoc, getDoc, setDoc, storage, ref, deleteObject } = window.firebase;
+        const sessionId = generateSessionId(sessionKey);
 
-            // A. Delete main session document
-            await deleteDoc(doc(db, 'colleges', cid, 'sessions', sessionId)).catch(() => {});
+        reportStep?.(`Registering cloud tombstone (${sessionKey})...`, 20);
+        const tombRef = doc(db, 'colleges', cid, 'system_data', 'tombstones');
+        await cloudOpWithNetworkGuard(
+            setDoc(tombRef, { tombstones }, { merge: true }),
+            `saving deletion tombstone (${sessionKey})`,
+            20000
+        );
 
-            // B. Delete student documents and chunks
-            const studentDocRef = doc(db, 'colleges', cid, 'session_students', sessionId);
-            const studentSnap = await getDoc(studentDocRef).catch(() => null);
-            if (studentSnap && studentSnap.exists()) {
-                const sData = studentSnap.data();
-                if (sData.isChunked && sData.totalChunks) {
-                    for (let i = 0; i < sData.totalChunks; i++) {
-                        await deleteDoc(doc(db, 'colleges', cid, 'session_students', `${sessionId}_chunk_${i}`)).catch(() => {});
-                    }
+        reportStep?.(`Deleting session metadata (${sessionKey})...`, 40);
+        await cloudOpWithNetworkGuard(
+            deleteDoc(doc(db, 'colleges', cid, 'sessions', sessionId)),
+            `deleting session header (${sessionKey})`,
+            20000
+        );
+
+        reportStep?.(`Deleting session student records (${sessionKey})...`, 60);
+        const studentDocRef = doc(db, 'colleges', cid, 'session_students', sessionId);
+        const studentSnap = await cloudOpWithNetworkGuard(
+            getDoc(studentDocRef),
+            `checking session students for delete (${sessionKey})`,
+            20000
+        );
+        if (studentSnap && studentSnap.exists()) {
+            const sData = studentSnap.data();
+            if (sData.isChunked && sData.totalChunks) {
+                for (let i = 0; i < sData.totalChunks; i++) {
+                    await cloudOpWithNetworkGuard(
+                        deleteDoc(doc(db, 'colleges', cid, 'session_students', `${sessionId}_chunk_${i}`)),
+                        `deleting student batch ${i + 1}/${sData.totalChunks} (${sessionKey})`,
+                        20000
+                    );
                 }
-                await deleteDoc(studentDocRef).catch(() => {});
             }
+            await cloudOpWithNetworkGuard(
+                deleteDoc(studentDocRef),
+                `deleting session student doc (${sessionKey})`,
+                20000
+            );
+        }
 
-            // C. Delete public seating
-            const chunkId = `${cid}_${sessionId}`;
-            await deleteDoc(doc(db, 'public_seating', chunkId)).catch(() => {});
+        reportStep?.(`Removing Student Portal seating (${sessionKey})...`, 80);
+        const chunkId = `${cid}_${sessionId}`;
+        await cloudOpWithNetworkGuard(
+            deleteDoc(doc(db, 'public_seating', chunkId)),
+            `removing Student Portal session (${sessionKey})`,
+            20000
+        );
+
+        if (!skipIndexUpdate) {
             const indexRef = doc(db, 'public_seating', cid);
-            const indexSnap = await getDoc(indexRef).catch(() => null);
+            const indexSnap = await cloudOpWithNetworkGuard(
+                getDoc(indexRef),
+                `reading Student Portal index (${sessionKey})`,
+                20000
+            );
             if (indexSnap && indexSnap.exists()) {
                 const data = indexSnap.data();
                 if (data.sessions && data.sessions[sessionKey]) {
                     delete data.sessions[sessionKey];
-                    if (!skipIndexUpdate) {
-                        await setDoc(indexRef, data).catch(() => {});
-                    }
+                    await cloudOpWithNetworkGuard(
+                        setDoc(indexRef, data),
+                        `updating Student Portal index (${sessionKey})`,
+                        20000
+                    );
                 }
             }
+        }
 
-            // D. Delete Storage historical file if date has no other sessions
-            const dateStr = sessionKey.split(' | ')[0].trim();
-            const currentRegistry = JSON.parse(localStorage.getItem('examAllKnownSessions') || '[]');
-            const sessionsForThisDate = currentRegistry.filter(sk => sk.startsWith(dateStr));
-            if (sessionsForThisDate.length <= 1 && storage) {
+        // Delete Storage historical file if date has no other sessions
+        const dateStr = sessionKey.split(' | ')[0].trim();
+        const currentRegistry = JSON.parse(localStorage.getItem('examAllKnownSessions') || '[]');
+        const sessionsForThisDate = currentRegistry.filter(sk => sk.startsWith(dateStr));
+        if (sessionsForThisDate.length === 0 && storage) {
+            try {
                 const storageRef = ref(storage, `historical_sessions/${cid}/${dateStr}.json`);
-                await deleteObject(storageRef).catch(() => {});
+                await cloudOpWithNetworkGuard(
+                    deleteObject(storageRef),
+                    `removing cloud archive (${dateStr})`,
+                    20000
+                );
+            } catch (stErr) {
+                if (!(stErr && (stErr.code === 'storage/object-not-found' || /object-not-found/i.test(stErr.message || '')))) {
+                    throw stErr;
+                }
             }
-        } catch (err) {
-            console.warn("Cloud cascade purge warning:", err);
+        }
+        return { ok: true };
+    };
+
+    if (isFirebaseCloudUser()) {
+        if (!options.silentTracked && cloudSyncState.activeTrackedDepth === 0) {
+            const syncRes = await runTrackedCloudSync({
+                title: 'Removing Session from Cloud...',
+                detail: `Deleting ${sessionKey} and updating Student Portal.`,
+                deleteSessions: [sessionKey]
+            }, runCloudPurge);
+            if (!syncRes || !syncRes.ok) {
+                if (typeof updateSyncStatus === 'function') updateSyncStatus("Delete Pending Sync", "error");
+                return syncRes;
+            }
+        } else {
+            await runCloudPurge(options.reportStep || null);
         }
     }
 
@@ -2943,11 +3104,12 @@ window.cascadeDeleteSession = async function(sessionKey, skipIndexUpdate = false
     }
 
     if (typeof updateSyncStatus === 'function') updateSyncStatus("Session Purged (All Tiers)", "success");
+    return { ok: true };
 };
 
 // Aliased so all existing delete callers execute full multi-tier cascade
-async function deleteSessionFromCloud(sessionKey, skipIndexUpdate = false) {
-    await window.cascadeDeleteSession(sessionKey, skipIndexUpdate);
+async function deleteSessionFromCloud(sessionKey, skipIndexUpdate = false, options = {}) {
+    return await window.cascadeDeleteSession(sessionKey, skipIndexUpdate, options);
 }
 window.deleteSessionFromCloud = deleteSessionFromCloud;
 
@@ -2969,9 +3131,11 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         queueChain: Promise.resolve(),
         currentStepReporter: null,
         sessions: new Map(), // sessionKey -> { skipStaffSync: boolean, publicSeating: boolean, allotmentPending: boolean }
+        deleteSessions: new Set(), // sessionKeys pending Cloud & Portal deletion
         sections: new Set(), // 'settings' | 'ops' | 'allocation' | 'staff' | 'baseData'
         downloadBaseData: false,
         downloadSessions: new Set(), // sessionKeys whose latest cloud data needs download
+        downloadMetadata: false, // full metadata/sessions list retry flag when startup fetch failed
         lastError: '',
         lastFailedAt: 0
     };
@@ -2986,11 +3150,11 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
     window.isFirebaseCloudUser = isFirebaseCloudUser;
 
     function hasUploadPendingSyncs() {
-        return cloudSyncState.sessions.size > 0 || cloudSyncState.sections.size > 0;
+        return cloudSyncState.sessions.size > 0 || cloudSyncState.sections.size > 0 || cloudSyncState.deleteSessions.size > 0;
     }
 
     function hasDownloadPendingSyncs() {
-        return Boolean(cloudSyncState.downloadBaseData) || cloudSyncState.downloadSessions.size > 0;
+        return Boolean(cloudSyncState.downloadBaseData) || cloudSyncState.downloadSessions.size > 0 || Boolean(cloudSyncState.downloadMetadata);
     }
 
     function hasPendingCloudSyncs() {
@@ -3027,8 +3191,10 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                     publicSeating: Boolean(meta?.publicSeating),
                     allotmentPending: Boolean(meta?.allotmentPending)
                 })),
+                deleteSessions: Array.from(cloudSyncState.deleteSessions),
                 downloadBaseData: Boolean(cloudSyncState.downloadBaseData),
-                downloadSessions: Array.from(cloudSyncState.downloadSessions)
+                downloadSessions: Array.from(cloudSyncState.downloadSessions),
+                downloadMetadata: Boolean(cloudSyncState.downloadMetadata)
             };
             localStorage.setItem(PENDING_CLOUD_SYNC_KEY, JSON.stringify(payload));
         } catch (e) {
@@ -3039,9 +3205,11 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
     function hydratePendingCloudSyncState(collegeId) {
         const cid = collegeId || getActiveCollegeId();
         cloudSyncState.sessions.clear();
+        cloudSyncState.deleteSessions.clear();
         cloudSyncState.sections.clear();
         cloudSyncState.downloadBaseData = false;
         cloudSyncState.downloadSessions.clear();
+        cloudSyncState.downloadMetadata = false;
         cloudSyncState.failedOnce = false;
         cloudSyncState.lastError = '';
         cloudSyncState.lastFailedAt = 0;
@@ -3071,12 +3239,22 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                             }
                         }
                     });
+                    (parsed.deleteSessions || []).forEach(sk => {
+                        if (sk) {
+                            cloudSyncState.deleteSessions.add(sk);
+                            cloudSyncState.sessions.delete(sk);
+                            cloudSyncState.downloadSessions.delete(sk);
+                        }
+                    });
                     if (parsed.downloadBaseData) {
                         cloudSyncState.downloadBaseData = true;
                     }
                     (parsed.downloadSessions || []).forEach(sk => {
-                        if (sk) cloudSyncState.downloadSessions.add(sk);
+                        if (sk && !cloudSyncState.deleteSessions.has(sk)) cloudSyncState.downloadSessions.add(sk);
                     });
+                    if (parsed.downloadMetadata) {
+                        cloudSyncState.downloadMetadata = true;
+                    }
                     if (hasPendingCloudSyncs()) {
                         cloudSyncState.failedOnce = true;
                         cloudSyncState.lastError = parsed.lastError || 'Previous sync did not finish.';
@@ -3104,9 +3282,11 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
             cloudSyncState.retryAutoTimer = null;
         }
         cloudSyncState.sessions.clear();
+        cloudSyncState.deleteSessions.clear();
         cloudSyncState.sections.clear();
         cloudSyncState.downloadBaseData = false;
         cloudSyncState.downloadSessions.clear();
+        cloudSyncState.downloadMetadata = false;
         cloudSyncState.failedOnce = false;
         cloudSyncState.activeTrackedDepth = 0;
         cloudSyncState.isRetrying = false;
@@ -3115,11 +3295,18 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         renderCloudSyncTopBanner('hidden');
     }
 
-    function recordPendingCloudSync({ sessions = [], sections = [], downloadBaseData = false, downloadSessions = [], errorReason = '' } = {}) {
+    function recordPendingCloudSync({ sessions = [], deleteSessions = [], sections = [], downloadBaseData = false, downloadSessions = [], downloadMetadata = false, errorReason = '' } = {}) {
+        (deleteSessions || []).forEach(sk => {
+            if (!sk) return;
+            cloudSyncState.deleteSessions.add(sk);
+            cloudSyncState.sessions.delete(sk);
+            cloudSyncState.downloadSessions.delete(sk);
+        });
         (sessions || []).forEach(entry => {
             if (!entry) return;
             const sk = typeof entry === 'string' ? entry : entry.sessionKey;
             if (!sk) return;
+            cloudSyncState.deleteSessions.delete(sk);
             const existing = cloudSyncState.sessions.get(sk) || {
                 skipStaffSync: true,
                 publicSeating: false,
@@ -3135,7 +3322,7 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
             });
         });
         (sections || []).forEach(sec => {
-            if (sec && sec !== 'slots' && sec !== 'heavy') {
+            if (sec && sec !== 'heavy') {
                 cloudSyncState.sections.add(sec);
             }
         });
@@ -3143,8 +3330,11 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
             cloudSyncState.downloadBaseData = true;
         }
         (downloadSessions || []).forEach(sk => {
-            if (sk) cloudSyncState.downloadSessions.add(sk);
+            if (sk && !cloudSyncState.deleteSessions.has(sk)) cloudSyncState.downloadSessions.add(sk);
         });
+        if (downloadMetadata) {
+            cloudSyncState.downloadMetadata = true;
+        }
         if (errorReason) cloudSyncState.lastError = errorReason;
         cloudSyncState.lastFailedAt = Date.now();
         persistPendingCloudSyncState();
@@ -3337,12 +3527,18 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         cloudSyncState.sessions.forEach((meta, sk) => {
             parts.push(meta?.allotmentPending ? `Room Allotment (${sk})` : `Session (${sk})`);
         });
+        cloudSyncState.deleteSessions.forEach(sk => {
+            parts.push(`Delete Session (${sk})`);
+        });
         if (cloudSyncState.downloadBaseData) {
             parts.push('Download Student Database');
         }
         cloudSyncState.downloadSessions.forEach(sk => {
             parts.push(`Download Session (${sk})`);
         });
+        if (cloudSyncState.downloadMetadata) {
+            parts.push('Sync Cloud Sessions & Config');
+        }
         return parts;
     }
 
@@ -3378,7 +3574,7 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         const retryBtn = document.getElementById('cloud-sync-top-retry-btn');
 
         const pendingList = describePendingCloudItems();
-        const totalPending = cloudSyncState.sections.size + cloudSyncState.sessions.size + (cloudSyncState.downloadBaseData ? 1 : 0) + cloudSyncState.downloadSessions.size;
+        const totalPending = cloudSyncState.sections.size + cloudSyncState.sessions.size + cloudSyncState.deleteSessions.size + (cloudSyncState.downloadBaseData ? 1 : 0) + cloudSyncState.downloadSessions.size + (cloudSyncState.downloadMetadata ? 1 : 0);
         const downloadOnlyPending = hasDownloadPendingSyncs() && !hasUploadPendingSyncs();
 
         if (mode === 'syncing') {
@@ -3535,6 +3731,22 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 return `${d} | ${s.Time}`;
             }));
             localStorage.setItem('examAllKnownSessions', JSON.stringify(Array.from(sessions)));
+
+            // Refresh per-session local hashes so Tier 2 fetch matches freshly downloaded master DB
+            try {
+                const bySess = {};
+                students.forEach(s => {
+                    const sk = `${(s.Date || '').trim()} | ${(s.Time || '').trim()}`;
+                    if (!bySess[sk]) bySess[sk] = [];
+                    bySess[sk].push(s);
+                });
+                const updatedHashes = {};
+                for (const [sk, list] of Object.entries(bySess)) {
+                    updatedHashes[sk] = await calculateDataHash(list);
+                }
+                localStorage.setItem('examLocalSessionHashes', JSON.stringify(updatedHashes));
+            } catch (_) {}
+
             updateSyncStatus("Synced (Storage)", "success");
         }
         return { ok: true, count: Array.isArray(students) ? students.length : 0 };
@@ -3560,6 +3772,7 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 initialStep: 'Checking pending uploads & downloads...'
             }, async (reportStep) => {
                 const sectionOrder = ['settings', 'ops', 'allocation', 'staff', 'baseData'];
+                const pendingDeleteSessions = Array.from(cloudSyncState.deleteSessions);
                 const pendingSections = Array.from(cloudSyncState.sections).sort((a, b) => {
                     const idxA = sectionOrder.indexOf(a);
                     const idxB = sectionOrder.indexOf(b);
@@ -3568,14 +3781,23 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 const pendingSessions = Array.from(cloudSyncState.sessions.entries());
                 const pendingDlBase = Boolean(cloudSyncState.downloadBaseData);
                 const pendingDlSessions = Array.from(cloudSyncState.downloadSessions);
-                const totalSteps = pendingSections.length + pendingSessions.length + (pendingDlBase ? 1 : 0) + pendingDlSessions.length;
+                const pendingDlMeta = Boolean(cloudSyncState.downloadMetadata);
+                const totalSteps = pendingDeleteSessions.length + pendingSections.length + pendingSessions.length + (pendingDlBase ? 1 : 0) + pendingDlSessions.length + (pendingDlMeta ? 1 : 0);
                 let completedSteps = 0;
                 let downloadedAny = false;
+
+                for (const sk of pendingDeleteSessions) {
+                    completedSteps++;
+                    reportStep(`Deleting session ${sk} from Cloud (${completedSteps}/${totalSteps})...`, Math.round((completedSteps / Math.max(1, totalSteps)) * 80));
+                    await window.cascadeDeleteSession(sk, false, { silentTracked: true, throwOnError: true, reportStep });
+                    cloudSyncState.deleteSessions.delete(sk);
+                    persistPendingCloudSyncState();
+                }
 
                 for (const sec of pendingSections) {
                     completedSteps++;
                     reportStep(`Uploading ${sec} (${completedSteps}/${totalSteps})...`, Math.round((completedSteps / Math.max(1, totalSteps)) * 80));
-                    await syncDataToCloud(sec, null, { silent: true, throwOnError: true, reportStep });
+                    await syncDataToCloud(sec, null, { silent: true, throwOnError: true, skipPrompt: sec === 'slots', reportStep });
                     clearPendingCloudSection(sec);
                 }
 
@@ -3630,6 +3852,19 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                         });
                     }
                     cloudSyncState.downloadSessions.delete(sk);
+                    persistPendingCloudSyncState();
+                    downloadedAny = true;
+                }
+
+                if (pendingDlMeta) {
+                    completedSteps++;
+                    reportStep(`Refreshing Cloud sessions & configuration (${completedSteps}/${totalSteps})...`, Math.round((completedSteps / Math.max(1, totalSteps)) * 97));
+                    if (typeof window.refreshCloudStartupSync === 'function') {
+                        await window.refreshCloudStartupSync({ reportStep, throwOnError: true });
+                    } else {
+                        await syncDataFromCloud(getActiveCollegeId());
+                    }
+                    cloudSyncState.downloadMetadata = false;
                     persistPendingCloudSyncState();
                     downloadedAny = true;
                 }
@@ -3738,6 +3973,12 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                     if (sk) clearPendingCloudSession(sk);
                 });
             }
+            if (Array.isArray(opts.deleteSessions)) {
+                opts.deleteSessions.forEach(sk => {
+                    if (sk) cloudSyncState.deleteSessions.delete(sk);
+                });
+                persistPendingCloudSyncState();
+            }
             if (Array.isArray(opts.pendingSections)) {
                 opts.pendingSections.forEach(sec => clearPendingCloudSection(sec));
             }
@@ -3747,6 +3988,10 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
             }
             if (Array.isArray(opts.downloadSessions)) {
                 opts.downloadSessions.forEach(sk => { if (sk) cloudSyncState.downloadSessions.delete(sk); });
+                persistPendingCloudSyncState();
+            }
+            if (opts.downloadMetadata) {
+                cloudSyncState.downloadMetadata = false;
                 persistPendingCloudSyncState();
             }
 
@@ -3777,9 +4022,11 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
 
             recordPendingCloudSync({
                 sessions: opts.pendingSessions || [],
+                deleteSessions: opts.deleteSessions || [],
                 sections: opts.pendingSections || [],
                 downloadBaseData: Boolean(opts.downloadBaseData),
                 downloadSessions: opts.downloadSessions || [],
+                downloadMetadata: Boolean(opts.downloadMetadata),
                 errorReason: reason
             });
             cloudSyncState.failedOnce = true;
@@ -3865,9 +4112,22 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
 
         const students = allStudentData.filter(s => s.Date === cleanDate && s.Time === cleanTime);
 
-        // Rooms (Read from LocalStorage)
+        // Rooms (Read from LocalStorage + IndexedDB Vault fallback for pruned 11th+ sessions)
         const allAllotments = JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
-        const sessionAllotment = allAllotments[sessionKey] || [];
+        let sessionAllotment = allAllotments[sessionKey];
+        if (!Array.isArray(sessionAllotment) || sessionAllotment.length === 0) {
+            const cleanTarget = sessionKey.replace(/\s/g, '');
+            const fuzzyKey = Object.keys(allAllotments).find(k => k.replace(/\s/g, '') === cleanTarget);
+            if (fuzzyKey && Array.isArray(allAllotments[fuzzyKey]) && allAllotments[fuzzyKey].length > 0) {
+                sessionAllotment = allAllotments[fuzzyKey];
+            } else if (typeof window.getRoomAllotmentIDB === 'function') {
+                const idbAllot = await window.getRoomAllotmentIDB(sessionKey).catch(() => null);
+                if (Array.isArray(idbAllot) && idbAllot.length > 0) {
+                    sessionAllotment = idbAllot;
+                }
+            }
+        }
+        if (!Array.isArray(sessionAllotment)) sessionAllotment = [];
 
         // QP Codes
         const allQPs = JSON.parse(localStorage.getItem('examQPCodes') || '{}');
@@ -3877,9 +4137,16 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         const allAbsentees = JSON.parse(localStorage.getItem('examAbsenteeList') || '{}');
         const sessionAbsentees = allAbsentees[sessionKey] || [];
 
-        // Scribes
+        // Scribes (with IndexedDB Scribe Vault fallback)
         const allScribes = JSON.parse(localStorage.getItem('examScribeAllotment') || '{}');
-        const sessionScribes = allScribes[sessionKey] || {};
+        let sessionScribes = allScribes[sessionKey];
+        if ((!sessionScribes || Object.keys(sessionScribes).length === 0) && typeof window.getScribeAllotmentIDB === 'function') {
+            const idbScribes = await window.getScribeAllotmentIDB(sessionKey).catch(() => null);
+            if (idbScribes && typeof idbScribes === 'object' && Object.keys(idbScribes).length > 0) {
+                sessionScribes = idbScribes;
+            }
+        }
+        if (!sessionScribes || typeof sessionScribes !== 'object') sessionScribes = {};
         // Invigilator Mapping (The Missing Part!)
         const allInvigMapping = JSON.parse(localStorage.getItem('examInvigilatorMapping') || '{}');
         const sessionInvigMap = allInvigMapping[sessionKey] || {};
@@ -4120,6 +4387,71 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         }
     }
 
+    // 🛡️ PEOPLE PRESERVATION HELPERS (Shared across Slot Sync, Recalc & Restore)
+    function slotHasPeopleData(slot) {
+        if (!slot || typeof slot !== 'object') return false;
+        return (
+            (Array.isArray(slot.assigned) && slot.assigned.length > 0) ||
+            (Array.isArray(slot.unavailable) && slot.unavailable.length > 0) ||
+            (Array.isArray(slot.attendance) && slot.attendance.length > 0) ||
+            (Array.isArray(slot.exchangeRequests) && slot.exchangeRequests.length > 0) ||
+            (Array.isArray(slot.replaced) && slot.replaced.length > 0) ||
+            Boolean(slot.supervision && (slot.supervision.cs || slot.supervision.sas))
+        );
+    }
+
+    function mergeInvigilationSlotPeople(localSlot, cloudSlot) {
+        const merged = { ...(localSlot || {}) };
+        if (!cloudSlot || typeof cloudSlot !== 'object') return merged;
+
+        const lAssigned = Array.isArray(merged.assigned) ? merged.assigned : [];
+        const cAssigned = Array.isArray(cloudSlot.assigned) ? cloudSlot.assigned : [];
+        merged.assigned = [...new Set([...lAssigned, ...cAssigned])];
+
+        if (cloudSlot.assignmentMeta || merged.assignmentMeta) {
+            merged.assignmentMeta = { ...(cloudSlot.assignmentMeta || {}), ...(merged.assignmentMeta || {}) };
+        }
+
+        const lUnav = Array.isArray(merged.unavailable) ? merged.unavailable : [];
+        const cUnav = Array.isArray(cloudSlot.unavailable) ? cloudSlot.unavailable : [];
+        const uniqueUnavEmails = [...new Set([
+            ...lUnav.map(u => typeof u === 'string' ? u : u?.email),
+            ...cUnav.map(u => typeof u === 'string' ? u : u?.email)
+        ].filter(Boolean))];
+        merged.unavailable = uniqueUnavEmails.map(email => {
+            const cObj = cUnav.find(u => (typeof u === 'string' ? u : u?.email) === email);
+            const lObj = lUnav.find(u => (typeof u === 'string' ? u : u?.email) === email);
+            return (typeof cObj === 'object' && cObj) || (typeof lObj === 'object' && lObj) || cObj || lObj || email;
+        });
+
+        const lAtt = Array.isArray(merged.attendance) ? merged.attendance : [];
+        const cAtt = Array.isArray(cloudSlot.attendance) ? cloudSlot.attendance : [];
+        if (lAtt.length > 0 || cAtt.length > 0) {
+            merged.attendance = [...new Set([...lAtt, ...cAtt])];
+        }
+
+        merged.exchangeRequests = [...new Set([...(merged.exchangeRequests || []), ...(cloudSlot.exchangeRequests || [])])];
+
+        if (Array.isArray(merged.replaced) || Array.isArray(cloudSlot.replaced)) {
+            const seenRep = new Set();
+            merged.replaced = [...(cloudSlot.replaced || []), ...(merged.replaced || [])].filter(item => {
+                const sig = JSON.stringify(item);
+                if (seenRep.has(sig)) return false;
+                seenRep.add(sig);
+                return true;
+            });
+        }
+
+        if (cloudSlot.supervision || merged.supervision) {
+            merged.supervision = { ...(cloudSlot.supervision || {}), ...(merged.supervision || {}) };
+        }
+        if (cloudSlot.allocationLog && !merged.allocationLog) merged.allocationLog = cloudSlot.allocationLog;
+        if (cloudSlot.isAdminLocked && merged.isAdminLocked === undefined) merged.isAdminLocked = true;
+        return merged;
+    }
+    window.slotHasPeopleData = slotHasPeopleData;
+    window.mergeInvigilationSlotPeople = mergeInvigilationSlotPeople;
+
     // 4. CLOUD UPLOAD FUNCTION (Pure V2)
     // Removed 'heavy' default. Now requires explicit target.
         async function syncDataToCloud(targetSection, affectedKey = null, options = {}) {
@@ -4132,12 +4464,17 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         if (!isFirebaseCloudUser()) return { ok: true, skipped: true };
 
         // Track interactive standalone calls with full-screen blur (1st time) or top bar animation (subsequent retries)
-        if (!options.silent && cloudSyncState.activeTrackedDepth === 0 && !isSyncing) {
+        if (!options.silent && cloudSyncState.activeTrackedDepth === 0) {
             return runTrackedCloudSync({
                 title: 'Syncing Data to Cloud...',
                 detail: `Uploading ${targetSection} updates to Firebase Cloud. Please keep this tab open.`,
-                pendingSections: targetSection === 'slots' ? [] : [targetSection]
+                pendingSections: [targetSection]
             }, async (reportStep) => {
+                let waitMs = 0;
+                while (isSyncing && waitMs < 30000) {
+                    await new Promise(r => setTimeout(r, 100));
+                    waitMs += 100;
+                }
                 return await syncDataToCloud(targetSection, affectedKey, {
                     ...options,
                     silent: true,
@@ -4229,46 +4566,65 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 }
             }
 
-            // 4. STAFF (🛡️ SMART MERGE: Prevents Admin Conflict)
+            // 4. STAFF (🛡️ SMART MERGE: Respects Explicit Deletions & Prevents Stale Overwrite)
             else if (targetSection === 'staff') {
                 const localRaw = localStorage.getItem('examStaffData');
-                if (localRaw) {
+                const localMapRaw = localStorage.getItem('examInvigilatorMapping');
+                if (localRaw || localMapRaw) {
                     const { getDoc: _getDoc } = window.firebase;
                     const cloudSnap = await cloudOpWithNetworkGuard(
                         _getDoc(doc(db, "colleges", cid, "system_data", "staff")),
                         'reading staff directory',
                         20000
                     );
-                    const cloudStaff = cloudSnap.exists() ? JSON.parse(cloudSnap.data().examStaffData || '[]') : [];
-                    let mergedStaff = JSON.parse(localRaw);
+                    const cloudData = cloudSnap.exists() ? (cloudSnap.data() || {}) : {};
+                    const cloudStaff = cloudData.examStaffData ? JSON.parse(cloudData.examStaffData || '[]') : [];
+                    const cloudDeleted = Array.isArray(cloudData.deletedStaffEmails) ? cloudData.deletedStaffEmails : [];
+                    const localDeleted = (() => {
+                        try { return JSON.parse(localStorage.getItem('examDeletedStaff') || '[]'); } catch (_) { return []; }
+                    })();
+                    const deletedSet = new Set([...cloudDeleted, ...localDeleted].map(e => String(e || '').trim().toLowerCase()).filter(Boolean));
+                    try { localStorage.setItem('examDeletedStaff', JSON.stringify(Array.from(deletedSet))); } catch (_) {}
 
-                    // 🛡️ Union Merge: Trust local but don't lose cloud-only additions
+                    // Prefer authoritative Cloud staff records (preserves archived status, roles, email edits from Invigilation Portal)
+                    // while keeping any non-deleted local-only additions.
+                    const localStaff = localRaw ? JSON.parse(localRaw) : [];
+                    const byEmail = new Map();
                     cloudStaff.forEach(cs => {
-                        if (!mergedStaff.find(ls => ls.email === cs.email)) {
-                            mergedStaff.push(cs);
-                        }
+                        const em = String(cs?.email || '').trim().toLowerCase();
+                        if (!em || deletedSet.has(em)) return;
+                        byEmail.set(em, cs);
                     });
+                    localStaff.forEach(ls => {
+                        const em = String(ls?.email || '').trim().toLowerCase();
+                        if (!em || deletedSet.has(em)) return;
+                        if (!byEmail.has(em)) byEmail.set(em, ls);
+                    });
+                    const mergedStaff = Array.from(byEmail.values());
+                    if (mergedStaff.length > 0 || cloudSnap.exists()) {
+                        localStorage.setItem('examStaffData', JSON.stringify(mergedStaff));
+                    }
 
-                    localStorage.setItem('examStaffData', JSON.stringify(mergedStaff));
-                    
                     // 🛡️ SMART MERGE: Protect Invigilator Room Mappings
-                    const localMapRaw = localStorage.getItem('examInvigilatorMapping');
                     let mergedMap = localMapRaw ? JSON.parse(localMapRaw) : {};
-                    const cloudMap = cloudSnap.exists() ? JSON.parse(cloudSnap.data().examInvigilatorMapping || '{}') : {};
-                    
-                    // Merge local into cloud (Combine keys)
+                    const cloudMap = cloudData.examInvigilatorMapping ? JSON.parse(cloudData.examInvigilatorMapping || '{}') : {};
+
                     Object.keys(cloudMap).forEach(key => {
                         if (affectedKey === "FORCE_OVERWRITE") return; // Authoritative Clear
                         if (key === affectedKey) return; // Authoritative Session Clear
-
                         if (!mergedMap[key]) mergedMap[key] = cloudMap[key];
                     });
 
-                    const data = { 
-                        examStaffData: JSON.stringify(mergedStaff),
+                    const data = {
                         examInvigilatorMapping: JSON.stringify(mergedMap),
-                        lastUpdated: timestamp 
+                        lastUpdated: timestamp
                     };
+                    if (mergedStaff.length > 0 || localRaw) {
+                        data.examStaffData = JSON.stringify(mergedStaff);
+                    }
+                    if (deletedSet.size > 0) {
+                        data.deletedStaffEmails = Array.from(deletedSet);
+                    }
                     await cloudOpWithNetworkGuard(
                         setDoc(doc(db, "colleges", cid, "system_data", "staff"), data, { merge: true }),
                         'saving staff directory & room mappings',
@@ -4277,19 +4633,39 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 }
             }
 
-            // 5. SLOTS (🛡️ ADMIN CONFIRMED WRITE)
-            // app.js is allowed to create/update slots but ONLY with explicit Admin approval.
+            // 5. SLOTS (🛡️ SHARDED DAILY SYNC + ADMIN CONFIRMED + PEOPLE PRESERVATION)
             else if (targetSection === 'slots') {
                 const localRaw = localStorage.getItem('examInvigilationSlots');
                 if (!localRaw) return { ok: true, skipped: true };
 
-                const { getDoc: _getDoc } = window.firebase;
-                const cloudSnap = await cloudOpWithNetworkGuard(
-                    _getDoc(doc(db, "colleges", cid, "system_data", "slots")),
+                const { getDoc: _getDoc, getDocs: _getDocs, collection: _collection, writeBatch: _writeBatch, deleteField: _deleteField } = window.firebase;
+                const shardsColRef = _collection(db, "colleges", cid, "slots_daily");
+                const slotsMetaRef = doc(db, "colleges", cid, "system_data", "slots");
+
+                const [shardsSnap, cloudMetaSnap] = await cloudOpWithNetworkGuard(
+                    Promise.all([_getDocs(shardsColRef), _getDoc(slotsMetaRef)]),
                     'checking cloud invigilation slots',
-                    20000
+                    25000
                 );
-                const cloudSlots = cloudSnap.exists() ? JSON.parse(cloudSnap.data().examInvigilationSlots || '{}') : {};
+
+                const existingShardMap = {};
+                const cloudSlots = {};
+                shardsSnap.forEach(s => {
+                    try {
+                        const parsed = JSON.parse(s.data().data || '{}');
+                        existingShardMap[s.id] = parsed;
+                        Object.assign(cloudSlots, parsed);
+                    } catch (_) {}
+                });
+
+                // Fold any unmigrated legacy system_data/slots entries under slots not yet in slots_daily
+                const legacySlots = (cloudMetaSnap.exists() && cloudMetaSnap.data().examInvigilationSlots)
+                    ? JSON.parse(cloudMetaSnap.data().examInvigilationSlots || '{}')
+                    : {};
+                Object.keys(legacySlots).forEach(k => {
+                    if (!cloudSlots[k]) cloudSlots[k] = legacySlots[k];
+                });
+
                 const localSlots = JSON.parse(localRaw);
 
                 // --- 🛡️ DIFF ANALYSIS ---
@@ -4297,82 +4673,118 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 const changedKeys = Object.keys(localSlots).filter(k => cloudSlots[k] && JSON.stringify(localSlots[k]) !== JSON.stringify(cloudSlots[k]));
                 const deletedKeys = Object.keys(cloudSlots).filter(k => !localSlots[k]);
 
-                if (newKeys.length > 0 || changedKeys.length > 0 || deletedKeys.length > 0) {
-                    let message = `⚠️ [INVIGILATION PROTECTION] app.js is trying to sync changes:\n\n`;
-                    if (newKeys.length > 0) message += `➕ ADDING: ${newKeys.length} new sessions.\n`;
-                    if (changedKeys.length > 0) message += `📝 UPDATING: ${changedKeys.length} existing sessions.\n`;
-                    if (deletedKeys.length > 0 && affectedKey !== "FORCE_OVERWRITE") {
-                         message += `🗑️ REMOVING: ${deletedKeys.length} sessions (NOT RECOMMENDED).\n`;
+                if (!options.skipPrompt) {
+                    if (newKeys.length > 0 || changedKeys.length > 0 || deletedKeys.length > 0) {
+                        let message = `⚠️ [INVIGILATION PROTECTION] app.js is trying to sync changes:\n\n`;
+                        if (newKeys.length > 0) message += `➕ ADDING: ${newKeys.length} new sessions.\n`;
+                        if (changedKeys.length > 0) message += `📝 UPDATING: ${changedKeys.length} existing sessions.\n`;
+                        if (deletedKeys.length > 0 && affectedKey !== "FORCE_OVERWRITE") {
+                            message += `🗑️ REMOVING: ${deletedKeys.length} sessions (NOT RECOMMENDED).\n`;
+                        }
+                        message += `\nDo you want to proceed with this update to the Invigilation Database?`;
+                        if (!await UiModal.confirm('Invigilation Protection', message)) {
+                            console.warn("🛡️ Sync Cancelled by Admin to protect slots.");
+                            updateSyncStatus("Sync Cancelled", "neutral");
+                            return { ok: true, cancelled: true };
+                        }
+                    } else if (!legacySlots || Object.keys(legacySlots).length === 0) {
+                        console.log("📥 app.js: No functional changes in slots. Skipping redundant write.");
+                        return { ok: true, skipped: true };
                     }
-                    
-                    message += `\nDo you want to proceed with this update to the Invigilation Database?`;
-                    
-                    if (!await UiModal.confirm('Invigilation Protection', message)) {
-                        console.warn("🛡️ Sync Cancelled by Admin to protect slots.");
-                        updateSyncStatus("Sync Cancelled", "neutral");
-                        return { ok: true, cancelled: true };
-                    }
-                } else {
-                    // No functional changes, just a pulse or metadata update
-                    console.log("📥 app.js: No functional changes in slots. Skipping redundant write.");
-                    return { ok: true, skipped: true };
                 }
 
-                // --- 🛡️ [PEOPLE PRESERVATION MERGE] ---
+                // --- 🛡️ [PEOPLE PRESERVATION MERGE] (Preserves Attendance, Volunteers, Unavailability, Supervision, Exchanges) ---
                 Object.keys(cloudSlots).forEach(key => {
                     const cSlot = cloudSlots[key];
                     if (localSlots[key]) {
-                        const localAssigned = localSlots[key].assigned || [];
-                        const cloudAssigned = cSlot.assigned || [];
-                        localSlots[key].assigned = [...new Set([...localAssigned, ...cloudAssigned])];
-
-                        const localUnavail = (localSlots[key].unavailable || []).map(u => typeof u === 'string' ? u : u.email);
-                        const cloudUnavail = (cSlot.unavailable || []).map(u => typeof u === 'string' ? u : u.email);
-                        const uniqueUnavail = [...new Set([...localUnavail, ...cloudUnavail])];
-                        
-                        localSlots[key].unavailable = uniqueUnavail.map(email => {
-                            const cloudObj = (cSlot.unavailable || []).find(u => (typeof u === 'string' ? u : u.email) === email);
-                            const localObj = (localSlots[key].unavailable || []).find(u => (typeof u === 'string' ? u : u.email) === email);
-                            return cloudObj || localObj || email;
-                        });
-
-                        localSlots[key].exchangeRequests = [...new Set([...(localSlots[key].exchangeRequests || []), ...(cSlot.exchangeRequests || [])])];
-                        if (cSlot.allocationLog && !localSlots[key].allocationLog) localSlots[key].allocationLog = cSlot.allocationLog;
+                        localSlots[key] = mergeInvigilationSlotPeople(localSlots[key], cSlot);
+                    } else if (slotHasPeopleData(cSlot)) {
+                        localSlots[key] = { ...cSlot, required: 0, studentCount: 0, isGhost: true };
                     } else {
-                        const hasPeople = (cSlot.assigned && cSlot.assigned.length > 0) || 
-                                          (cSlot.unavailable && cSlot.unavailable.length > 0) ||
-                                          (cSlot.exchangeRequests && cSlot.exchangeRequests.length > 0);
-                        
-                        if (hasPeople) {
-                            localSlots[key] = { ...cSlot, required: 0, studentCount: 0, isGhost: true }; 
-                        }
+                        // app.js must NEVER delete slots from slots_daily — Invigilation deletes happen in Invigilation Portal only
+                        localSlots[key] = cSlot;
                     }
                 });
 
-                // --- PROCEED WITH SECURE WRITE ---
-                const payload = { 
-                    examInvigilationSlots: JSON.stringify(localSlots),
-                    lastUpdated: window.firebase.serverTimestamp()
+                localStorage.setItem('examInvigilationSlots', JSON.stringify(localSlots));
+
+                const getSlotShardId = (key) => {
+                    try {
+                        const [dRaw] = key.split(' | ');
+                        const parts = (dRaw || '').trim().replace(/[-/]/g, '.').split('.');
+                        if (parts.length < 3) return "unknown";
+                        return (parts[0].length === 4)
+                            ? `${parts[0]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}`
+                            : `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+                    } catch (_) { return "unknown"; }
                 };
 
-                // Merge Advance Unavailability safely
-                const localUnavRaw = localStorage.getItem('invigAdvanceUnavailability');
-                if (localUnavRaw) {
-                    const cloudUnav = cloudSnap.exists() ? JSON.parse(cloudSnap.data().invigAdvanceUnavailability || '{}') : {};
-                    const localUnav = JSON.parse(localUnavRaw);
-                    
-                    Object.keys(cloudUnav).forEach(date => {
-                        if (!localUnav[date]) localUnav[date] = cloudUnav[date];
+                const nextShards = {};
+                Object.keys(localSlots).forEach(k => {
+                    const sid = getSlotShardId(k);
+                    if (!nextShards[sid]) nextShards[sid] = {};
+                    nextShards[sid][k] = localSlots[k];
+                });
+
+                const changedShardIds = Object.keys(nextShards).filter(sid => {
+                    return JSON.stringify(existingShardMap[sid] || {}) !== JSON.stringify(nextShards[sid]);
+                });
+
+                for (let i = 0; i < changedShardIds.length; i += 450) {
+                    const chunkBatch = _writeBatch(db);
+                    changedShardIds.slice(i, i + 450).forEach(sid => {
+                        const shardRef = doc(db, "colleges", cid, "slots_daily", sid);
+                        chunkBatch.set(shardRef, {
+                            data: JSON.stringify(nextShards[sid]),
+                            lastUpdated: window.firebase.serverTimestamp()
+                        });
                     });
-                    payload.invigAdvanceUnavailability = JSON.stringify(localUnav);
+                    await cloudOpWithNetworkGuard(
+                        chunkBatch.commit(),
+                        'saving daily invigilation slots',
+                        25000
+                    );
                 }
 
-                await cloudOpWithNetworkGuard(
-                    setDoc(doc(db, "colleges", cid, "system_data", "slots"), payload, { merge: true }),
-                    'saving invigilation slots',
-                    25000
-                );
-                console.log("✅ app.js: Invigilation data updated (Admin Confirmed).");
+                // Sync Advance Unavailability safely & clean deprecated root field if present
+                const metaPayload = {};
+                let writeMeta = false;
+                const localUnavRaw = localStorage.getItem('invigAdvanceUnavailability');
+                if (localUnavRaw) {
+                    const cloudUnav = cloudMetaSnap.exists() ? JSON.parse(cloudMetaSnap.data().invigAdvanceUnavailability || '{}') : {};
+                    const localUnav = JSON.parse(localUnavRaw);
+                    Object.keys(cloudUnav).forEach(date => {
+                        if (!localUnav[date]) {
+                            localUnav[date] = cloudUnav[date];
+                        } else {
+                            ['FN', 'AN'].forEach(sess => {
+                                const cList = Array.isArray(cloudUnav[date][sess]) ? cloudUnav[date][sess] : [];
+                                const lList = Array.isArray(localUnav[date][sess]) ? localUnav[date][sess] : [];
+                                const lEmails = new Set(lList.map(u => typeof u === 'string' ? u : u?.email));
+                                cList.forEach(cu => {
+                                    const em = typeof cu === 'string' ? cu : cu?.email;
+                                    if (em && !lEmails.has(em)) lList.push(cu);
+                                });
+                                localUnav[date][sess] = lList;
+                            });
+                        }
+                    });
+                    metaPayload.invigAdvanceUnavailability = JSON.stringify(localUnav);
+                    writeMeta = true;
+                }
+                if (cloudMetaSnap.exists() && cloudMetaSnap.data().examInvigilationSlots !== undefined && _deleteField) {
+                    metaPayload.examInvigilationSlots = _deleteField();
+                    writeMeta = true;
+                }
+                if (writeMeta) {
+                    metaPayload.lastUpdated = window.firebase.serverTimestamp();
+                    await cloudOpWithNetworkGuard(
+                        setDoc(slotsMetaRef, metaPayload, { merge: true }),
+                        'saving invigilation metadata',
+                        20000
+                    );
+                }
+                console.log(`✅ app.js: Invigilation daily shards updated (${changedShardIds.length} shard(s)).`);
                 updateSyncStatus("Slots Updated", "success");
             }
 
@@ -4426,8 +4838,14 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
             console.error("Sync Failed:", e);
             updateSyncStatus("Save Error", "error");
             if (syncQueue.sections.size > 0) {
-                recordPendingCloudSync({ sections: Array.from(syncQueue.sections) });
+                const queued = Array.from(syncQueue.sections);
                 syncQueue.sections.clear();
+                recordPendingCloudSync({
+                    sections: queued,
+                    errorReason: formatCloudSyncErrorReason(e)
+                });
+                cloudSyncState.failedOnce = true;
+                if (typeof renderCloudSyncTopBanner === 'function') renderCloudSyncTopBanner('failed');
             }
             if (options.throwOnError || cloudSyncState.activeTrackedDepth > 0) throw e;
             return { ok: false, error: e };
@@ -11849,8 +12267,24 @@ async function syncToPrintManager() {
         }
     });
     navSearch.addEventListener('click', () => showView(viewSearch, navSearch)); 
-    navReports.addEventListener('click', () => { showView(viewReports, navReports); if (typeof window.fetchOperationsData === 'function') window.fetchOperationsData(); });
-    navAbsentees.addEventListener('click', () => { showView(viewAbsentees, navAbsentees); if (typeof window.fetchOperationsData === 'function') window.fetchOperationsData(); });
+    navReports.addEventListener('click', () => {
+        showView(viewReports, navReports);
+        const repSel = document.getElementById('reports-session-select');
+        if (repSel && repSel.value && repSel.value !== 'all' && typeof window.fetchSessionOpsForSession === 'function') {
+            window.fetchSessionOpsForSession(repSel.value);
+        } else if (typeof window.fetchOperationsData === 'function') {
+            window.fetchOperationsData();
+        }
+    });
+    navAbsentees.addEventListener('click', () => {
+        showView(viewAbsentees, navAbsentees);
+        const absSel = document.getElementById('session-select');
+        if (absSel && absSel.value && typeof window.fetchSessionOpsForSession === 'function') {
+            window.fetchSessionOpsForSession(absSel.value);
+        } else if (typeof window.fetchOperationsData === 'function') {
+            window.fetchOperationsData();
+        }
+    });
     navSettings.addEventListener('click', () => { showView(viewSettings, navSettings); if (typeof window.fetchSettingsData === 'function') window.fetchSettingsData(); });
     // Add this line with your other navigation listeners
     if (navHelp) {
@@ -13811,7 +14245,13 @@ window.real_populate_qp_code_session_dropdown = function () {
                         await batch.commit();
                         console.log("V2 and V1 data wiped successfully.");
                         
-                        // E. Sync lightweight clean metadata registries to clear calendar bubbles
+                        // E. Purge Student Portal seating docs for this college so deleted data isn't left live
+                        const { query: _query, where: _where } = window.firebase;
+                        const pubSnap = await getDocs(_query(collection(db, "public_seating"), _where("collegeId", "==", currentCollegeId)));
+                        for (const pDoc of pubSnap.docs) { await deleteDoc(pDoc.ref).catch(() => {}); }
+                        await deleteDoc(doc(db, "public_seating", currentCollegeId)).catch(() => {});
+
+                        // F. Sync lightweight clean metadata registries to clear calendar bubbles
                         if (typeof syncDataToCloud === 'function') {
                             await syncDataToCloud('baseData');
                             await syncDataToCloud('ops');
@@ -18680,20 +19120,23 @@ Are you sure you want to update these records?
                 if (isFirebaseCloudUser()) {
                     const remainingInOld = allStudentData.some(s => s.Date === oldDate && s.Time === oldTime);
                     const pendingSess = [];
+                    const delSess = [];
                     if (remainingInOld) pendingSess.push({ sessionKey: oldSessionKey, skipStaffSync: false });
+                    else delSess.push(oldSessionKey);
                     if (isRescheduled && oldSessionKey !== newSessionKey) pendingSess.push({ sessionKey: newSessionKey, skipStaffSync: false });
 
                     const syncRes = await runTrackedCloudSync({
                         title: 'Syncing Student Updates to Cloud...',
                         detail: 'Uploading updated student database and session data to Firebase Cloud.',
                         pendingSections: ['baseData'],
-                        pendingSessions: pendingSess
+                        pendingSessions: pendingSess,
+                        deleteSessions: delSess
                     }, async (reportStep) => {
                         reportStep('Uploading master student database...', 35);
                         await syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
                         if (!remainingInOld && typeof deleteSessionFromCloud === 'function') {
                             reportStep(`Cleaning removed session ${oldSessionKey}...`, 65);
-                            await deleteSessionFromCloud(oldSessionKey);
+                            await deleteSessionFromCloud(oldSessionKey, false, { silentTracked: true, throwOnError: true, reportStep });
                         } else {
                             reportStep(`Syncing session ${oldSessionKey}...`, 65);
                             await syncSessionToCloud(oldSessionKey, false, { silent: true, throwOnError: true, reportStep });
@@ -21341,10 +21784,10 @@ window.handlePythonExtraction = async function (jsonString) {
                 const mainRef = doc(db, "colleges", currentCollegeId);
                 const cid = currentCollegeId;
 
+                // In FULL nuke, preserve staff directory & duty history inside system_data/staff (matches "Invigilation Module & Staff data are SAFE")
                 const collectionsToDelete = ['operations', 'allocation'];
                 if (mode === 'FULL') {
                     collectionsToDelete.push('settings');
-                    collectionsToDelete.push('staff');
                 }
 
                 collectionsToDelete.forEach(type => {
@@ -21352,12 +21795,19 @@ window.handlePythonExtraction = async function (jsonString) {
                 });
 
                 const nukeTs = new Date().toISOString();
+                const { deleteField: _deleteField, storage: _storage, ref: _ref, deleteObject: _deleteObject, query: _query, where: _where } = window.firebase;
                 const updatePayload = {
                     lastUpdated: nukeTs,
                     lastWipeEvent: nukeTs
                 };
+                if (_deleteField) {
+                    updatePayload.baseDataHash = _deleteField();
+                    updatePayload.lastUploadEvent = _deleteField();
+                }
                 localStorage.setItem('lastWipeEvent', nukeTs);
                 localStorage.setItem('lastUpdated', nukeTs);
+                localStorage.removeItem('localBaseDataHash');
+                localStorage.removeItem('lastUploadEvent');
 
                 keysToWipe.forEach(key => {
                     if (key === 'examCollegeName') updatePayload[key] = "University of Calicut";
@@ -21367,6 +21817,8 @@ window.handlePythonExtraction = async function (jsonString) {
                 });
 
                 batch.update(mainRef, updatePayload);
+                // Clear only room-to-invigilator mappings on system_data/staff; leave examStaffData intact
+                batch.set(doc(db, "colleges", cid, "system_data", "staff"), { examInvigilatorMapping: '{}' }, { merge: true });
 
                 const statusEl = document.getElementById('nuke-executing-status');
                 if (statusEl) statusEl.textContent = "Vaporizing live session databases...";
@@ -21379,6 +21831,16 @@ window.handlePythonExtraction = async function (jsonString) {
 
                 const stuSnap = await getDocs(studentsColRef);
                 for (const stuDoc of stuSnap.docs) { await deleteDoc(stuDoc.ref); }
+
+                const pubSnap = await getDocs(_query(collection(db, "public_seating"), _where("collegeId", "==", currentCollegeId)));
+                for (const pDoc of pubSnap.docs) { await deleteDoc(pDoc.ref).catch(() => {}); }
+                await deleteDoc(doc(db, "public_seating", currentCollegeId)).catch(() => {});
+
+                if (_storage && _ref && _deleteObject) {
+                    try {
+                        await _deleteObject(_ref(_storage, `colleges/${cid}/data/examBaseData.json`));
+                    } catch (_) {}
+                }
 
                 await batch.commit();
             }
@@ -23746,39 +24208,38 @@ function updateSessionOpsLockUI() {
                         console.warn("Registry update error:", regErr);
                     }
 
-                    // 4e. Sync invigilation slots if available
-                    if (typeof window.syncSlotsToCloud === 'function') {
-                        try {
-                            await window.syncSlotsToCloud("FORCE_OVERWRITE");
-                        } catch (slotErr) {
-                            console.warn("Slot sync failed:", slotErr);
-                        }
-                    }
+                    // 4e. Track if moved session had an invigilation slot
                 }
 
                 // 5. Cloud Sync
                 let reschedSyncOk = true;
                 if (isFirebaseCloudUser()) {
+                    const slotsChangedInReschedule = Boolean(isRescheduled && JSON.parse(localStorage.getItem('examInvigilationSlots') || '{}')[newSessionKey]);
                     const pendingSess = [{ sessionKey: newSessionKey, skipStaffSync: false }];
                     if (remainingInOldSession > 0) pendingSess.unshift({ sessionKey: currentSession, skipStaffSync: false });
                     const syncRes = await runTrackedCloudSync({
                         title: 'Syncing Rescheduled Session to Cloud...',
                         detail: `Syncing ${studentCount} rescheduled records and master database to Firebase Cloud.`,
-                        pendingSections: ['baseData'],
-                        pendingSessions: pendingSess
+                        pendingSections: slotsChangedInReschedule ? ['baseData', 'slots'] : ['baseData'],
+                        pendingSessions: pendingSess,
+                        deleteSessions: remainingInOldSession === 0 ? [currentSession] : []
                     }, async (reportStep) => {
-                        reportStep('Uploading master student database...', 25);
+                        reportStep('Uploading master student database...', 20);
                         await syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
                         if (remainingInOldSession === 0 && typeof deleteSessionFromCloud === 'function') {
-                            reportStep(`Removing empty old session ${currentSession}...`, 55);
-                            await deleteSessionFromCloud(currentSession);
+                            reportStep(`Removing empty old session ${currentSession}...`, 45);
+                            await deleteSessionFromCloud(currentSession, false, { silentTracked: true, throwOnError: true, reportStep });
                         } else if (typeof syncSessionToCloud === 'function') {
-                            reportStep(`Updating old session ${currentSession}...`, 55);
+                            reportStep(`Updating old session ${currentSession}...`, 45);
                             await syncSessionToCloud(currentSession, false, { silent: true, throwOnError: true, reportStep });
                         }
                         if (typeof syncSessionToCloud === 'function') {
-                            reportStep(`Uploading rescheduled session ${newSessionKey}...`, 85);
+                            reportStep(`Uploading rescheduled session ${newSessionKey}...`, 75);
                             await syncSessionToCloud(newSessionKey, false, { silent: true, throwOnError: true, reportStep });
+                        }
+                        if (slotsChangedInReschedule) {
+                            reportStep('Updating daily invigilation slot shards...', 92);
+                            await syncDataToCloud('slots', "FORCE_OVERWRITE", { silent: true, throwOnError: true, skipPrompt: true, reportStep });
                         }
                     });
                     reschedSyncOk = Boolean(syncRes && syncRes.ok);
@@ -23849,7 +24310,7 @@ function updateSessionOpsLockUI() {
                     }
                 };
 
-                // 3. Delete Associated Data
+                // 3. Delete Associated Data (NEVER wipe examInvigilationSlots — invigilation attendance/volunteers stay protected)
                 await deleteKeyInStorage('examRoomAllotment');
                 if (typeof window.deleteRoomAllotmentIDB === 'function') {
                     await window.deleteRoomAllotmentIDB(currentSession);
@@ -23859,35 +24320,24 @@ function updateSessionOpsLockUI() {
                 await deleteKeyInStorage('examInvigilatorMapping');
                 await deleteKeyInStorage('examQPCodes');
                 await deleteKeyInStorage('examHistoricalMeta');
-                await deleteKeyInStorage('examInvigilationSlots');
 
-                // Register tombstone
-                try {
-                    const tombstones = JSON.parse(localStorage.getItem('examDeletedSessions') || '{}');
-                    tombstones[currentSession] = { deletedAt: Date.now(), reason: 'session_delete' };
-                    localStorage.setItem('examDeletedSessions', JSON.stringify(tombstones));
-                } catch(e) {}
-
-                // Remove from Master Known Sessions Registry
-                let knownSess = JSON.parse(localStorage.getItem('examAllKnownSessions') || '[]');
-                knownSess = knownSess.filter(k => k !== currentSession);
-                localStorage.setItem('examAllKnownSessions', JSON.stringify(knownSess));
-
-                // MODULAR SYNC (V2)
+                // MODULAR SYNC (V2): Authoritative Cloud & Student Portal Purge
                 let delSyncOk = true;
                 if (isFirebaseCloudUser()) {
                     const syncRes = await runTrackedCloudSync({
-                        title: 'Syncing Session Deletion to Cloud...',
-                        detail: `Removing ${currentSession} and updating master database in Firebase Cloud.`,
+                        title: 'Deleting Session from Cloud...',
+                        detail: `Removing ${currentSession} from Cloud & Student Portal and updating master database.`,
                         pendingSections: ['baseData'],
-                        pendingSessions: [{ sessionKey: currentSession, skipStaffSync: false }]
+                        deleteSessions: [currentSession]
                     }, async (reportStep) => {
-                        reportStep(`Updating session ${currentSession}...`, 40);
-                        await syncSessionToCloud(currentSession, false, { silent: true, throwOnError: true, reportStep });
+                        reportStep(`Removing session ${currentSession} from Cloud & Portal...`, 40);
+                        await deleteSessionFromCloud(currentSession, false, { silentTracked: true, throwOnError: true, reportStep });
                         reportStep('Uploading master student database...', 80);
                         await syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
                     });
                     delSyncOk = Boolean(syncRes && syncRes.ok);
+                } else {
+                    await deleteSessionFromCloud(currentSession, false);
                 }
 
                 if (delSyncOk) {
@@ -29209,13 +29659,26 @@ if (displayLoc) {
         if (subtitle) subtitle.textContent = isMerge ? "Merging Data Modules" : "Replacing Active Database";
         if (badge) badge.textContent = "⚙️";
 
+        window.isDriveRestoringData = true;
         try {
             if (!isMerge) {
+                // Preserve Firebase Auth & Workspace keys while wiping local exam data cleanly
+                const preservedKeys = new Map();
+                for (let idx = 0; idx < localStorage.length; idx++) {
+                    const k = localStorage.key(idx);
+                    if (k && (k.startsWith('firebase:') || k === 'my_college_id' || k === 'isAdminUser' || k === 'last_user_email' || k === 'lastActiveViewId' || k === 'lastActiveNavId')) {
+                        preservedKeys.set(k, localStorage.getItem(k));
+                    }
+                }
                 localStorage.clear();
-                await saveExamDataIDB([]);
+                preservedKeys.forEach((v, k) => localStorage.setItem(k, v));
+                if (typeof window.clearAllRoomAllotmentsIDB === 'function') {
+                    await window.clearAllRoomAllotmentsIDB().catch(() => {});
+                }
+                await saveExamDataIDB([], true, true);
             }
 
-            // Restore & Sync securely
+            // Restore & Sync securely (suppress intermediate Firebase auto-sync loops until all keys land)
             let count = 0;
             for (const key of Object.keys(data)) {
                 if (key === 'examBaseData') {
@@ -29226,9 +29689,9 @@ if (displayLoc) {
                         const existingKeys = new Set(existingData.map(getRowKey));
                         
                         const newUniqueData = importedStudents.filter(student => !existingKeys.has(getRowKey(student)));
-                        await saveExamDataIDB([...existingData, ...newUniqueData]);
+                        await saveExamDataIDB([...existingData, ...newUniqueData], true, true);
                     } else {
-                        await saveExamDataIDB(importedStudents);
+                        await saveExamDataIDB(importedStudents, true, true);
                     }
                     count++;
                     
@@ -29257,42 +29720,9 @@ if (displayLoc) {
                             
                             Object.keys(importedSlots).forEach(k => {
                                 if (existingSlots[k]) {
-                                    // 1. Union assigned invigilators (preserves volunteers & existing assignments)
-                                    const exAssigned = existingSlots[k].assigned || [];
-                                    const impAssigned = importedSlots[k].assigned || [];
-                                    existingSlots[k].assigned = [...new Set([...exAssigned, ...impAssigned])];
-
-                                    // 2. Merge assignment metadata (preserve VOLUNTEER, AUTO, ADMIN badges)
-                                    if (importedSlots[k].assignmentMeta || existingSlots[k].assignmentMeta) {
-                                        existingSlots[k].assignmentMeta = {
-                                            ...(importedSlots[k].assignmentMeta || {}),
-                                            ...(existingSlots[k].assignmentMeta || {}) // Live state takes precedence
-                                        };
-                                    }
-
-                                    // 3. Merge unavailability / inconveniences without losing details
-                                    const exUnav = (existingSlots[k].unavailable || []).map(u => typeof u === 'string' ? u : u.email);
-                                    const impUnav = (importedSlots[k].unavailable || []).map(u => typeof u === 'string' ? u : u.email);
-                                    const uniqueUnavEmails = [...new Set([...exUnav, ...impUnav])];
-                                    existingSlots[k].unavailable = uniqueUnavEmails.map(email => {
-                                        const exObj = (existingSlots[k].unavailable || []).find(u => (typeof u === 'string' ? u : u.email) === email);
-                                        const impObj = (importedSlots[k].unavailable || []).find(u => (typeof u === 'string' ? u : u.email) === email);
-                                        return exObj || impObj || email;
-                                    });
-
-                                    // 4. Merge exchange requests
-                                    existingSlots[k].exchangeRequests = [...new Set([
-                                        ...(existingSlots[k].exchangeRequests || []),
-                                        ...(importedSlots[k].exchangeRequests || [])
-                                    ])];
-
-                                    // 5. Merge legacy volunteers array if present
-                                    if (importedSlots[k].volunteers && Array.isArray(importedSlots[k].volunteers)) {
-                                        if (!existingSlots[k].volunteers) existingSlots[k].volunteers = [];
-                                        importedSlots[k].volunteers.forEach(v => {
-                                            if (!existingSlots[k].volunteers.includes(v)) existingSlots[k].volunteers.push(v);
-                                        });
-                                    }
+                                    existingSlots[k] = typeof mergeInvigilationSlotPeople === 'function'
+                                        ? mergeInvigilationSlotPeople(importedSlots[k], existingSlots[k])
+                                        : importedSlots[k];
                                 } else {
                                     existingSlots[k] = importedSlots[k];
                                 }
@@ -29336,199 +29766,243 @@ if (displayLoc) {
                 }
             }
 
-            // Sync to Cloud (if online) directly to avoid isSyncing queue locks and race conditions
-            if (window.currentCollegeId && navigator.onLine && count > 0) {
-                updateSyncStatus("Restoring Cloud...", "neutral");
-                const { db, doc, setDoc, getDoc, writeBatch } = window.firebase;
-                const cid = window.currentCollegeId;
+            allStudentData = await loadExamDataIDB() || [];
+            if (typeof jsonDataStore !== 'undefined' && jsonDataStore) {
+                jsonDataStore.innerHTML = JSON.stringify(allStudentData);
+            }
 
-                // 1. Sync settings
-                const settingsKeys = [
-                    'examCollegeName', 'examRoomConfig', 'examStreamsConfig',
-                    'examSessionNames', 'examRulesConfig', 'examRemunerationConfig',
-                    'examAllKnownSessions', 'examMixingStrategy', 'studentPortalGateMinutes'
-                ];
-                const settingsData = {};
-                settingsKeys.forEach(k => {
-                    const val = localStorage.getItem(k);
-                    if (val !== null) settingsData[k] = val;
-                });
-                settingsData.lastUpdated = new Date().toISOString();
-                if (Object.keys(settingsData).length > 1) {
-                    await setDoc(doc(db, "colleges", cid, "system_data", "settings"), settingsData, { merge: true });
-                }
+            let cloudSyncFinalized = true;
+            if (isFirebaseCloudUser() && count > 0) {
+                localStorage.setItem('pendingDriveRestoreSync', 'true');
+                const restoredSessionKeys = Array.from(new Set(allStudentData.map(s => `${(s.Date || '').trim()} | ${(s.Time || '').trim()}`))).filter(sk => sk !== ' | ');
+                const pendingSections = ['settings', 'ops', 'allocation', 'staff', 'baseData'];
+                if (localStorage.getItem('examInvigilationSlots')) pendingSections.push('slots');
 
-                // 2. Sync operations
-                const opsData = {};
-                const valSessions = localStorage.getItem('examAllKnownSessions');
-                if (valSessions !== null) opsData['examAllKnownSessions'] = valSessions;
-                if (Object.keys(opsData).length > 0) {
-                    await setDoc(doc(db, "colleges", cid, "system_data", "operations"), opsData, { merge: true });
-                }
+                const restoreRes = await runTrackedCloudSync({
+                    title: 'Restoring Backup to Cloud...',
+                    detail: `Uploading settings, staff, slots, master database, and ${restoredSessionKeys.length} session(s) to Cloud.`,
+                    pendingSections,
+                    pendingSessions: restoredSessionKeys.map(sk => ({ sessionKey: sk, skipStaffSync: true, publicSeating: false }))
+                }, async (reportStep) => {
+                    updateSyncStatus("Restoring Cloud...", "neutral");
+                    const { db, doc, setDoc, getDoc, getDocs, deleteDoc, collection, query, where, writeBatch, deleteField } = window.firebase;
+                    const cid = getActiveCollegeId();
 
-                // 3. Sync allocation
-                const allocData = {};
-                const valScribe = localStorage.getItem('examScribeList');
-                if (valScribe !== null) allocData['examScribeList'] = valScribe;
-                if (Object.keys(allocData).length > 0) {
-                    await setDoc(doc(db, "colleges", cid, "system_data", "allocation"), allocData, { merge: true });
-                }
+                    // 1. Settings, Operations & Allocation
+                    reportStep('Restoring global configuration & registries...', 15);
+                    await syncDataToCloud('settings', null, { silent: true, throwOnError: true, reportStep });
+                    await syncDataToCloud('ops', null, { silent: true, throwOnError: true, reportStep });
+                    await syncDataToCloud('allocation', null, { silent: true, throwOnError: true, reportStep });
 
-                // 4. Sync staff
-                const localStaff = localStorage.getItem('examStaffData');
-                const localMap = localStorage.getItem('examInvigilatorMapping');
-                const staffDataPayload = {};
-                if (localStaff) staffDataPayload.examStaffData = localStaff;
-                if (localMap) staffDataPayload.examInvigilatorMapping = localMap;
-                staffDataPayload.lastUpdated = new Date().toISOString();
-                if (Object.keys(staffDataPayload).length > 1) {
-                    await setDoc(doc(db, "colleges", cid, "system_data", "staff"), staffDataPayload, { merge: true });
-                }
+                    // 2. Staff Directory & Mappings (Preserves existing active cloud staff unless explicitly deleted)
+                    reportStep('Restoring staff directory & room mappings...', 28);
+                    await syncDataToCloud('staff', null, { silent: true, throwOnError: true, reportStep });
 
-                // 5. Sync invigilation slots (daily shards) with People Preservation
-                const localSlotsRaw = localStorage.getItem('examInvigilationSlots');
-                if (localSlotsRaw) {
-                    let slotsObj = {};
-                    try { slotsObj = JSON.parse(localSlotsRaw); } catch(e) {}
-                    if (slotsObj && typeof slotsObj === 'object' && Object.keys(slotsObj).length > 0) {
-                        const shards = {};
-                        const getShardId = (key) => {
-                            try {
-                                const [dRaw] = key.split(' | ');
-                                const dStr = dRaw.replace(/-/g, '.');
-                                const parts = dStr.split('.');
-                                if (parts.length < 3) return "unknown";
-                                return `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
-                            } catch (e) { return "unknown"; }
-                        };
-                        
-                        Object.keys(slotsObj).forEach(k => {
-                            const sid = getShardId(k);
-                            if (!shards[sid]) shards[sid] = {};
-                            shards[sid][k] = slotsObj[k];
-                        });
-                        
-                        const shardIds = Object.keys(shards);
-                        const CHUNK_SIZE = 450;
-                        for (let i = 0; i < shardIds.length; i += CHUNK_SIZE) {
-                            const batch = writeBatch(db);
-                            const chunk = shardIds.slice(i, i + CHUNK_SIZE);
-                            for (const sid of chunk) {
-                                const shardRef = doc(db, "colleges", cid, "slots_daily", sid);
-                                let finalShardData = shards[sid] || {};
+                    // 3. Invigilation Slots & Advance Unavailability (ALWAYS People Preservation — protects Attendance, Volunteers, Unavailability)
+                    const localSlotsRaw = localStorage.getItem('examInvigilationSlots');
+                    if (localSlotsRaw) {
+                        reportStep('Restoring daily invigilation slots with People Preservation...', 40);
+                        let slotsObj = {};
+                        try { slotsObj = JSON.parse(localSlotsRaw); } catch (_) {}
+                        if (slotsObj && typeof slotsObj === 'object' && Object.keys(slotsObj).length > 0) {
+                            const shards = {};
+                            const getShardId = (key) => {
+                                try {
+                                    const [dRaw] = key.split(' | ');
+                                    const parts = (dRaw || '').replace(/[-/]/g, '.').split('.');
+                                    if (parts.length < 3) return "unknown";
+                                    return (parts[0].length === 4)
+                                        ? `${parts[0]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}`
+                                        : `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+                                } catch (_) { return "unknown"; }
+                            };
+                            Object.keys(slotsObj).forEach(k => {
+                                const sid = getShardId(k);
+                                if (!shards[sid]) shards[sid] = {};
+                                shards[sid][k] = slotsObj[k];
+                            });
 
-                                // 🛡️ Cloud Merge: Ensure active cloud volunteering and inconveniences are preserved
-                                if (isMerge) {
-                                    try {
-                                        const cloudSnap = await getDoc(shardRef);
-                                        if (cloudSnap.exists()) {
-                                            const cloudShard = JSON.parse(cloudSnap.data().data || '{}');
-                                            Object.keys(cloudShard).forEach(sk => {
-                                                const cSlot = cloudShard[sk];
-                                                if (finalShardData[sk]) {
-                                                    // Union assignments
-                                                    const lAssigned = finalShardData[sk].assigned || [];
-                                                    const cAssigned = cSlot.assigned || [];
-                                                    finalShardData[sk].assigned = [...new Set([...lAssigned, ...cAssigned])];
+                            const existingCloudSnap = await cloudOpWithNetworkGuard(
+                                getDocs(collection(db, "colleges", cid, "slots_daily")),
+                                'reading cloud daily slot shards for restore merge',
+                                25000
+                            );
+                            const existingCloudByShard = {};
+                            existingCloudSnap.forEach(s => {
+                                try { existingCloudByShard[s.id] = JSON.parse(s.data().data || '{}'); } catch (_) {}
+                            });
 
-                                                    // Merge metadata (preserves VOLUNTEER status)
-                                                    if (cSlot.assignmentMeta || finalShardData[sk].assignmentMeta) {
-                                                        finalShardData[sk].assignmentMeta = {
-                                                            ...(cSlot.assignmentMeta || {}),
-                                                            ...(finalShardData[sk].assignmentMeta || {})
-                                                        };
-                                                    }
-
-                                                    // Union inconveniences
-                                                    const lUnav = (finalShardData[sk].unavailable || []).map(u => typeof u === 'string' ? u : u.email);
-                                                    const cUnav = (cSlot.unavailable || []).map(u => typeof u === 'string' ? u : u.email);
-                                                    const uniqueUnav = [...new Set([...lUnav, ...cUnav])];
-                                                    finalShardData[sk].unavailable = uniqueUnav.map(email => {
-                                                        const cObj = (cSlot.unavailable || []).find(u => (typeof u === 'string' ? u : u.email) === email);
-                                                        const lObj = (finalShardData[sk].unavailable || []).find(u => (typeof u === 'string' ? u : u.email) === email);
-                                                        return cObj || lObj || email;
-                                                    });
-
-                                                    // Union exchanges
-                                                    finalShardData[sk].exchangeRequests = [...new Set([
-                                                        ...(finalShardData[sk].exchangeRequests || []),
-                                                        ...(cSlot.exchangeRequests || [])
-                                                    ])];
-                                                } else {
-                                                    // Preserve slot from cloud if missing from backup
-                                                    finalShardData[sk] = cSlot;
-                                                }
-                                            });
+                            const shardIds = Object.keys(shards);
+                            for (let i = 0; i < shardIds.length; i += 450) {
+                                const batch = writeBatch(db);
+                                shardIds.slice(i, i + 450).forEach(sid => {
+                                    const shardRef = doc(db, "colleges", cid, "slots_daily", sid);
+                                    const finalShardData = shards[sid] || {};
+                                    const cloudShard = existingCloudByShard[sid] || {};
+                                    Object.keys(cloudShard).forEach(sk => {
+                                        const cSlot = cloudShard[sk];
+                                        if (finalShardData[sk]) {
+                                            finalShardData[sk] = mergeInvigilationSlotPeople(finalShardData[sk], cSlot);
+                                        } else if (slotHasPeopleData(cSlot) || isMerge) {
+                                            finalShardData[sk] = isMerge ? cSlot : { ...cSlot, required: 0, studentCount: 0, isGhost: true };
                                         }
-                                    } catch (cloudErr) {
-                                        console.warn("Restore cloud shard merge note:", sid, cloudErr);
-                                    }
-                                }
-
-                                if (isMerge) {
+                                    });
                                     Object.assign(slotsObj, finalShardData);
-                                }
-
-                                batch.set(shardRef, { data: JSON.stringify(finalShardData), lastUpdated: new Date() });
+                                    batch.set(shardRef, { data: JSON.stringify(finalShardData), lastUpdated: new Date() });
+                                });
+                                await cloudOpWithNetworkGuard(batch.commit(), 'saving restored daily slot shards', 25000);
                             }
-                            await batch.commit();
-                        }
-
-                        if (isMerge) {
                             localStorage.setItem('examInvigilationSlots', JSON.stringify(slotsObj));
                         }
                     }
-                }
 
-                // 6. Sync advanced unavailability with People Preservation
-                const localUnavRaw = localStorage.getItem('invigAdvanceUnavailability');
-                if (localUnavRaw) {
-                    const slotsRef = doc(db, "colleges", cid, "system_data", "slots");
-                    let finalUnav = JSON.parse(localUnavRaw || '{}');
-
-                    if (isMerge) {
-                        try {
-                            const cloudSnap = await getDoc(slotsRef);
-                            if (cloudSnap.exists()) {
-                                const cloudUnav = JSON.parse(cloudSnap.data().invigAdvanceUnavailability || '{}');
-                                Object.keys(cloudUnav).forEach(d => {
-                                    if (!finalUnav[d]) {
-                                        finalUnav[d] = cloudUnav[d];
-                                    } else {
-                                        ['FN', 'AN'].forEach(sess => {
-                                            const cList = cloudUnav[d][sess] || [];
-                                            const lList = finalUnav[d][sess] || [];
-                                            const lEmails = lList.map(u => typeof u === 'string' ? u : u.email);
-                                            cList.forEach(cu => {
-                                                const cEmail = typeof cu === 'string' ? cu : cu.email;
-                                                if (!lEmails.includes(cEmail)) lList.push(cu);
-                                            });
-                                            finalUnav[d][sess] = lList;
+                    const localUnavRaw = localStorage.getItem('invigAdvanceUnavailability');
+                    const slotsMetaRef = doc(db, "colleges", cid, "system_data", "slots");
+                    const cloudSlotsMetaSnap = await cloudOpWithNetworkGuard(
+                        getDoc(slotsMetaRef),
+                        'reading advance unavailability for restore merge',
+                        20000
+                    );
+                    const metaUpdate = {};
+                    if (localUnavRaw) {
+                        let finalUnav = {};
+                        try { finalUnav = JSON.parse(localUnavRaw || '{}'); } catch (_) {}
+                        if (cloudSlotsMetaSnap.exists() && cloudSlotsMetaSnap.data().invigAdvanceUnavailability) {
+                            const cloudUnav = JSON.parse(cloudSlotsMetaSnap.data().invigAdvanceUnavailability || '{}');
+                            Object.keys(cloudUnav).forEach(d => {
+                                if (!finalUnav[d]) {
+                                    finalUnav[d] = cloudUnav[d];
+                                } else {
+                                    ['FN', 'AN'].forEach(sess => {
+                                        const cList = cloudUnav[d][sess] || [];
+                                        const lList = finalUnav[d][sess] || [];
+                                        const lEmails = new Set(lList.map(u => typeof u === 'string' ? u : u?.email));
+                                        cList.forEach(cu => {
+                                            const cEmail = typeof cu === 'string' ? cu : cu?.email;
+                                            if (cEmail && !lEmails.has(cEmail)) lList.push(cu);
                                         });
-                                    }
-                                });
+                                        finalUnav[d][sess] = lList;
+                                    });
+                                }
+                            });
+                        }
+                        metaUpdate.invigAdvanceUnavailability = JSON.stringify(finalUnav);
+                        localStorage.setItem('invigAdvanceUnavailability', JSON.stringify(finalUnav));
+                    }
+                    if (cloudSlotsMetaSnap.exists() && cloudSlotsMetaSnap.data().examInvigilationSlots !== undefined && deleteField) {
+                        metaUpdate.examInvigilationSlots = deleteField();
+                    }
+                    if (Object.keys(metaUpdate).length > 0) {
+                        await cloudOpWithNetworkGuard(setDoc(slotsMetaRef, metaUpdate, { merge: true }), 'saving restored unavailability', 20000);
+                    }
+                    localStorage.removeItem('pendingInvigilationRestoreSync');
+
+                    // 4. Master Student Database
+                    reportStep('Uploading restored master student database...', 55);
+                    await syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
+
+                    // 5. In Replace Mode, remove obsolete pre-restore Cloud sessions & public seating (never touches Invigilation Slots)
+                    const restoredIdSet = new Set(restoredSessionKeys.map(sk => generateSessionId(sk)));
+                    if (!isMerge) {
+                        reportStep('Cleaning obsolete pre-restore Cloud sessions...', 65);
+                        const [cloudSessSnap, cloudStuSnap, pubSnap] = await cloudOpWithNetworkGuard(
+                            Promise.all([
+                                getDocs(collection(db, 'colleges', cid, 'sessions')),
+                                getDocs(collection(db, 'colleges', cid, 'session_students')),
+                                getDocs(query(collection(db, 'public_seating'), where('collegeId', '==', cid)))
+                            ]),
+                            'scanning stale sessions for replace cleanup',
+                            25000
+                        );
+                        for (const sDoc of cloudSessSnap.docs) {
+                            if (!restoredIdSet.has(sDoc.id)) {
+                                await cloudOpWithNetworkGuard(deleteDoc(sDoc.ref), 'cleaning stale cloud session', 15000);
                             }
-                        } catch (cloudUnavErr) {
-                            console.warn("Advance unavailability cloud merge note:", cloudUnavErr);
+                        }
+                        for (const stDoc of cloudStuSnap.docs) {
+                            const baseId = stDoc.id.split('_chunk_')[0];
+                            if (!restoredIdSet.has(baseId)) {
+                                await cloudOpWithNetworkGuard(deleteDoc(stDoc.ref), 'cleaning stale cloud session students', 15000);
+                            }
+                        }
+                        for (const pDoc of pubSnap.docs) {
+                            await cloudOpWithNetworkGuard(deleteDoc(pDoc.ref), 'cleaning stale public seating', 15000);
                         }
                     }
 
-                    await setDoc(slotsRef, { 
-                        invigAdvanceUnavailability: JSON.stringify(finalUnav) 
-                    }, { merge: true });
-                    localStorage.setItem('invigAdvanceUnavailability', JSON.stringify(finalUnav));
-                }
-            }
+                    // 6. Upload All Restored Sessions & Rebuild Public Seating Index
+                    const today = new Date();
+                    today.setHours(0, 0, 0, 0);
+                    const publicIndexSessions = {};
+                    const allScribes = JSON.parse(localStorage.getItem('examScribeAllotment') || '{}');
+                    const allRoomAllots = JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
 
-            localStorage.setItem('pendingDriveRestoreSync', 'true');
+                    for (let i = 0; i < restoredSessionKeys.length; i++) {
+                        const skey = restoredSessionKeys[i];
+                        const pct = 70 + Math.round(((i + 1) / Math.max(1, restoredSessionKeys.length)) * 25);
+                        reportStep(`Syncing restored session ${i + 1}/${restoredSessionKeys.length}: ${skey}...`, pct);
+                        await syncSessionToCloud(skey, true, { silent: true, throwOnError: true, reportStep });
+
+                        let sAllot = allRoomAllots[skey];
+                        if ((!sAllot || sAllot.length === 0) && typeof window.getRoomAllotmentIDB === 'function') {
+                            sAllot = await window.getRoomAllotmentIDB(skey).catch(() => null);
+                        }
+                        if (Array.isArray(sAllot) && sAllot.length > 0) {
+                            try {
+                                const [dRaw] = skey.split(' | ');
+                                const [d, m, y] = (dRaw || '').replace(/-/g, '.').split('.');
+                                const sDate = new Date(y, m - 1, d);
+                                if (sDate >= today) {
+                                    let sScribe = allScribes[skey];
+                                    if (!sScribe && typeof window.getScribeAllotmentIDB === 'function') {
+                                        sScribe = await window.getScribeAllotmentIDB(skey).catch(() => null);
+                                    }
+                                    await publishSeatingToPublic(skey, sAllot, sScribe || {}, true);
+                                    publicIndexSessions[skey] = { docId: `${cid}_${generateSessionId(skey)}`, lastUpdated: Date.now() };
+                                }
+                            } catch (_) {}
+                        }
+                    }
+
+                    if (Object.keys(publicIndexSessions).length > 0) {
+                        const indexRef = doc(db, 'public_seating', cid);
+                        let mergedPub = publicIndexSessions;
+                        if (isMerge) {
+                            const prevPub = await cloudOpWithNetworkGuard(getDoc(indexRef), 'reading public seating index for merge', 15000);
+                            if (prevPub.exists() && prevPub.data().sessions) {
+                                mergedPub = { ...prevPub.data().sessions, ...publicIndexSessions };
+                            }
+                        }
+                        const savedGateRaw = localStorage.getItem('studentPortalGateMinutes');
+                        const currentGateMins = (savedGateRaw === 'locked') ? 'locked' : (parseInt(savedGateRaw) || 45);
+                        await cloudOpWithNetworkGuard(
+                            setDoc(indexRef, {
+                                collegeId: cid,
+                                collegeName: localStorage.getItem('examCollegeName') || 'My College',
+                                gateMinutes: currentGateMins,
+                                sessions: mergedPub
+                            }),
+                            'updating Student Portal index after restore',
+                            20000
+                        );
+                    }
+
+                    localStorage.setItem('lastBaseDataSync', new Date().toISOString());
+                    localStorage.removeItem('pendingDriveRestoreSync');
+                    updateSyncStatus("Cloud Restore Complete!", "success");
+                });
+                cloudSyncFinalized = Boolean(restoreRes && restoreRes.ok);
+            } else {
+                localStorage.removeItem('pendingDriveRestoreSync');
+            }
 
             // Transition to Step 3 (Outcome)
             if (stepExec) stepExec.classList.add('hidden');
             if (stepComplete) stepComplete.classList.remove('hidden');
 
-            if (title) title.textContent = "Recovery Successful";
-            if (subtitle) subtitle.textContent = "System Restored & Synchronized";
-            if (badge) badge.textContent = "✅";
+            if (title) title.textContent = cloudSyncFinalized ? "Recovery Successful" : "Restored Locally (Cloud Pending)";
+            if (subtitle) subtitle.textContent = cloudSyncFinalized ? "System Restored & Synchronized" : "Click Retry Cloud Sync after reload";
+            if (badge) badge.textContent = cloudSyncFinalized ? "✅" : "⚠️";
 
             const iconBox = document.getElementById('restore-complete-icon-box');
             const compTitle = document.getElementById('restore-complete-title');
@@ -29536,11 +30010,17 @@ if (displayLoc) {
             const reloadBtn = document.getElementById('btn-restore-complete-reload');
 
             if (iconBox) {
-                iconBox.textContent = "✅";
-                iconBox.className = "w-16 h-16 rounded-3xl bg-green-100 text-green-600 mx-auto flex items-center justify-center text-3xl shadow-inner border border-green-200";
+                iconBox.textContent = cloudSyncFinalized ? "✅" : "⚠️";
+                iconBox.className = cloudSyncFinalized
+                    ? "w-16 h-16 rounded-3xl bg-green-100 text-green-600 mx-auto flex items-center justify-center text-3xl shadow-inner border border-green-200"
+                    : "w-16 h-16 rounded-3xl bg-amber-100 text-amber-600 mx-auto flex items-center justify-center text-3xl shadow-inner border border-amber-200";
             }
-            if (compTitle) compTitle.textContent = "Recovery Successful!";
-            if (compMsg) compMsg.textContent = `Restored ${count} data modules (${isMerge ? 'Merged safely with active data' : 'Replaced active database cleanly'}). Cloud synchronization finalized.`;
+            if (compTitle) compTitle.textContent = cloudSyncFinalized ? "Recovery Successful!" : "Restored Locally (Cloud Sync Pending)";
+            if (compMsg) {
+                compMsg.textContent = cloudSyncFinalized
+                    ? `Restored ${count} data modules (${isMerge ? 'Merged safely with active data' : 'Replaced active database cleanly'}). Cloud & Student Portal synchronization finalized.`
+                    : `Restored ${count} data modules locally, but Cloud upload was interrupted. After reload, use the Retry Cloud Sync banner once internet returns.`;
+            }
             if (reloadBtn) {
                 reloadBtn.innerHTML = "<span>🔄 Reload Application Now</span>";
                 reloadBtn.onclick = () => window.location.reload();
@@ -29549,6 +30029,8 @@ if (displayLoc) {
         } catch (err) {
             console.error("Full Restore Error:", err);
             window.showRestoreErrorModal("Restore Failed", "An error occurred during restore: " + err.message);
+        } finally {
+            window.isDriveRestoringData = false;
         }
     };
 
@@ -31627,8 +32109,7 @@ window.executeBulkDelete = async function() {
                 'examAbsenteeList',
                 'examQPCodes',
                 'examInvigilatorMapping',
-                'examHistoricalMeta',
-                'examInvigilationSlots'
+                'examHistoricalMeta'
             ];
             
             auxKeys.forEach(key => {
@@ -31663,32 +32144,19 @@ window.executeBulkDelete = async function() {
             }
         }
 
-        // 3. Sync to Cloud (Smart Handling)
+        // 3. Classify Deleted vs Modified Sessions (before tracked sync)
+        const fullyDeletedSessions = [];
+        const updatedSessions = [];
         for (const sessionKey of sessionsToDelete) {
             const [dPart, tPart] = sessionKey.split(' | ');
             const remainingInSession = allStudentData.filter(s =>
                 (s.Date || "").trim() === (dPart || "").trim() &&
                 (s.Time || "").trim() === (tPart || "").trim()
             );
-
             if (remainingInSession.length === 0) {
-                // Entire session is empty -> Full Delete from Cloud (Skip indexHammer)
-                await deleteSessionFromCloud(sessionKey, true);
+                fullyDeletedSessions.push(sessionKey);
             } else {
-                // Session still has other exam data -> Re-sync updated state to Cloud
-                if (typeof syncSessionToCloud === 'function') {
-                    // ⚡ [SPEED FIX]: Skip staff sync inside the loop; we do a single sync at the end.
-                    await syncSessionToCloud(sessionKey, true);
-                    
-                    // --- 🛡️ [AUDIT FIX]: Update Public Seating Portal ---
-                    // Ensures deleted students are removed from the searchable portal.
-                    if (typeof publishSeatingToPublic === 'function') {
-                        const allRoomAllots = JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
-                        const allScribeAllots = JSON.parse(localStorage.getItem('examScribeAllotment') || '{}');
-                        // ⚡ BULK MODE: Update the session doc, but skip updating the master index every time.
-                        await publishSeatingToPublic(sessionKey, allRoomAllots[sessionKey], allScribeAllots[sessionKey], true);
-                    }
-                }
+                updatedSessions.push(sessionKey);
             }
         }
 
@@ -31703,7 +32171,7 @@ window.executeBulkDelete = async function() {
             if (d && t) sessionsInDb.add(`${d} | ${t}`);
         });
 
-        // 2. Add sessions from Invigilation Slots (Preserves Virtual/Planned sessions)
+        // 2. Add sessions from Invigilation Slots (Preserves Virtual/Planned sessions in dropdowns)
         const activeSlots = JSON.parse(localStorage.getItem('examInvigilationSlots') || '{}');
         Object.keys(activeSlots).forEach(sk => {
             if (sk.includes('|')) {
@@ -31722,34 +32190,91 @@ window.executeBulkDelete = async function() {
         if (isFirebaseCloudUser()) {
             const syncRes = await runTrackedCloudSync({
                 title: 'Syncing Session Cleanup to Cloud...',
-                detail: 'Updating public portal index and Firebase records.',
-                pendingSections: ['ops', 'allocation', 'baseData']
+                detail: 'Deleting removed sessions, updating public portal index, and syncing Firebase.',
+                pendingSections: ['ops', 'allocation', 'baseData'],
+                deleteSessions: fullyDeletedSessions,
+                pendingSessions: updatedSessions.map(sk => ({ sessionKey: sk, skipStaffSync: true, publicSeating: true }))
             }, async (reportStep) => {
-                reportStep('Updating Student Portal index...', 25);
-                const { db, doc, setDoc } = window.firebase;
-                const indexRef = doc(db, 'public_seating', currentCollegeId);
-                const newPublicSessions = {};
-                
-                finalRegistry.forEach(sk => {
-                    const docId = `${currentCollegeId}_${generateSessionId(sk)}`;
-                    newPublicSessions[sk] = { docId, lastUpdated: Date.now() };
-                });
+                const totalItems = fullyDeletedSessions.length + updatedSessions.length;
+                let doneItems = 0;
 
-                const savedGateRaw = localStorage.getItem('studentPortalGateMinutes');
-                const currentGateMins = (savedGateRaw === 'locked') ? 'locked' : (parseInt(savedGateRaw) || 45);
-                await cloudOpWithNetworkGuard(
-                    setDoc(indexRef, {
-                        collegeId: currentCollegeId,
-                        collegeName: localStorage.getItem('examCollegeName') || 'My College',
-                        gateMinutes: currentGateMins,
-                        sessions: newPublicSessions
-                    }),
-                    'updating public seating index after delete',
+                for (const sessionKey of fullyDeletedSessions) {
+                    doneItems++;
+                    reportStep(`Deleting ${sessionKey} (${doneItems}/${Math.max(1, totalItems)})...`, Math.round((doneItems / Math.max(1, totalItems)) * 45));
+                    await deleteSessionFromCloud(sessionKey, true, { silentTracked: true, throwOnError: true, reportStep });
+                }
+
+                for (const sessionKey of updatedSessions) {
+                    doneItems++;
+                    reportStep(`Updating remaining candidates in ${sessionKey} (${doneItems}/${Math.max(1, totalItems)})...`, Math.round((doneItems / Math.max(1, totalItems)) * 45));
+                    if (typeof syncSessionToCloud === 'function') {
+                        await syncSessionToCloud(sessionKey, true, { silent: true, throwOnError: true, reportStep });
+                        if (typeof publishSeatingToPublic === 'function') {
+                            const allRoomAllots = JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
+                            const allScribeAllots = JSON.parse(localStorage.getItem('examScribeAllotment') || '{}');
+                            let sAllot = allRoomAllots[sessionKey];
+                            if ((!sAllot || sAllot.length === 0) && typeof window.getRoomAllotmentIDB === 'function') {
+                                sAllot = await window.getRoomAllotmentIDB(sessionKey).catch(() => null);
+                            }
+                            await publishSeatingToPublic(sessionKey, sAllot || [], allScribeAllots[sessionKey] || {}, true);
+                        }
+                    }
+                }
+
+                reportStep('Updating Student Portal index...', 60);
+                const { db, doc, getDoc, setDoc, deleteDoc } = window.firebase;
+                const indexRef = doc(db, 'public_seating', currentCollegeId);
+                const existingIndexSnap = await cloudOpWithNetworkGuard(
+                    getDoc(indexRef),
+                    'reading public seating index for delete cleanup',
                     20000
                 );
-                console.log("🚀 [Portal Sync]: Authoritative Index Flush Complete.");
+                if (existingIndexSnap.exists()) {
+                    const existingData = existingIndexSnap.data() || {};
+                    const existingSessions = { ...(existingData.sessions || {}) };
+                    const deletedSet = new Set(fullyDeletedSessions);
+                    const today = new Date();
+                    today.setHours(0, 0, 0, 0);
 
-                reportStep('Syncing session registry & master database...', 60);
+                    for (const [sKey, meta] of Object.entries(existingSessions)) {
+                        let shouldDelete = deletedSet.has(sKey);
+                        if (!shouldDelete) {
+                            try {
+                                const [dRaw] = sKey.split(' | ');
+                                const [d, m, y] = dRaw.replace(/-/g, '.').split('.');
+                                const sessionDate = new Date(y, m - 1, d);
+                                if (sessionDate < today) {
+                                    shouldDelete = true;
+                                    if (meta && meta.docId) {
+                                        await deleteDoc(doc(db, 'public_seating', meta.docId)).catch(() => {});
+                                    }
+                                }
+                            } catch (_) {}
+                        }
+                        if (shouldDelete) delete existingSessions[sKey];
+                    }
+
+                    updatedSessions.forEach(sk => {
+                        if (existingSessions[sk]) {
+                            existingSessions[sk].lastUpdated = Date.now();
+                        }
+                    });
+
+                    const savedGateRaw = localStorage.getItem('studentPortalGateMinutes');
+                    const currentGateMins = (savedGateRaw === 'locked') ? 'locked' : (parseInt(savedGateRaw) || 45);
+                    await cloudOpWithNetworkGuard(
+                        setDoc(indexRef, {
+                            collegeId: currentCollegeId,
+                            collegeName: localStorage.getItem('examCollegeName') || 'My College',
+                            gateMinutes: currentGateMins,
+                            sessions: existingSessions
+                        }),
+                        'updating public seating index after delete',
+                        20000
+                    );
+                }
+
+                reportStep('Syncing session registry & master database...', 80);
                 try {
                     await syncDataToCloud('ops', null, { silent: true, throwOnError: true, reportStep });
                     await syncDataToCloud('allocation', null, { silent: true, throwOnError: true, reportStep });
@@ -31763,6 +32288,10 @@ window.executeBulkDelete = async function() {
                 }
             });
             bulkDeleteSyncOk = Boolean(syncRes && syncRes.ok);
+        } else {
+            for (const sessionKey of fullyDeletedSessions) {
+                await deleteSessionFromCloud(sessionKey, true);
+            }
         }
 
         // 🛡️ [AUDIT FIX]: Disabled Invigilation slot syncing in app.js.
@@ -32885,19 +33414,30 @@ document.addEventListener("visibilitychange", () => {
             startCloudPolling(window._currentSyncHandle);
         }
         
-        // 2. Auto-Refresh the exact data for the tab you are currently looking at
+        // 2. Auto-Refresh active tab data AND flush any pending Cloud retries if online
+        if (typeof isFirebaseCloudUser === 'function' && isFirebaseCloudUser() && navigator.onLine && typeof hasPendingCloudSyncs === 'function' && hasPendingCloudSyncs() && typeof scheduleAutoRetryPendingCloudSync === 'function') {
+            scheduleAutoRetryPendingCloudSync(400);
+        }
+
         if (typeof viewQPCodes !== 'undefined' && !viewQPCodes.classList.contains('hidden')) {
             const qpSelect = document.getElementById('session-select-qp');
             if (qpSelect && qpSelect.value && typeof window.fetchQPDataForSession === 'function') window.fetchQPDataForSession(qpSelect.value);
         }
         else if (typeof viewAbsentees !== 'undefined' && !viewAbsentees.classList.contains('hidden')) {
-            if (typeof window.fetchOperationsData === 'function') window.fetchOperationsData();
+            const absSel = document.getElementById('session-select');
+            if (absSel && absSel.value && typeof window.fetchSessionOpsForSession === 'function') window.fetchSessionOpsForSession(absSel.value);
+            else if (typeof window.fetchOperationsData === 'function') window.fetchOperationsData();
         }
         else if (typeof viewReports !== 'undefined' && !viewReports.classList.contains('hidden')) {
-            if (typeof window.fetchOperationsData === 'function') window.fetchOperationsData();
+            const repSel = document.getElementById('reports-session-select');
+            if (repSel && repSel.value && repSel.value !== 'all' && typeof window.fetchSessionOpsForSession === 'function') window.fetchSessionOpsForSession(repSel.value);
+            else if (typeof window.fetchOperationsData === 'function') window.fetchOperationsData();
         }
         else if (typeof viewRoomAllotment !== 'undefined' && !viewRoomAllotment.classList.contains('hidden')) {
             if (typeof window.fetchSettingsData === 'function') window.fetchSettingsData();
+            if (typeof currentSessionKey !== 'undefined' && currentSessionKey && typeof window.fetchSessionOpsForSession === 'function') {
+                window.fetchSessionOpsForSession(currentSessionKey);
+            }
         }
         else if (typeof viewEditData !== 'undefined' && !viewEditData.classList.contains('hidden')) {
             if (typeof window.fetchStaffData === 'function') window.fetchStaffData();
