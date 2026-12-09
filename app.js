@@ -920,6 +920,9 @@ async function finalizeAppLoad() {
         console.warn("finalizeAppLoad warning:", err);
     }
     dismissLoader();
+    if (typeof window._onAfterAppFinalizedSyncCheck === 'function') {
+        try { window._onAfterAppFinalizedSyncCheck(); } catch (_) {}
+    }
 }
 window.finalizeAppLoad = finalizeAppLoad;
 
@@ -2177,45 +2180,38 @@ window.recalcInvigSlots = async function () {
                 updateSyncStatus("Synced (Instant)", "success");
                 updateLoaderProgress(72, "Student records verified. Syncing exam sessions...");
             } else {
-                const controller = new AbortController();
-                const fetchTimer = setTimeout(() => controller.abort(), 15000);
-                try {
-                    const { storage, ref, getDownloadURL } = window.firebase;
-                    updateSyncStatus("Checking Firebase Storage...", "neutral");
-                    updateLoaderProgress(65, "Downloading student database from cloud storage...");
-                    const storageRef = ref(storage, `colleges/${collegeId}/data/examBaseData.json`);
-
-                    const url = await withTimeout(getDownloadURL(storageRef), 10000, "Storage URL lookup timed out");
-                    const response = await fetch(url, { signal: controller.signal });
-                    const students = await response.json();
-                    
-                    if (students && students.length > 0) {
-                        allStudentData = students;
-                        await saveExamDataIDB(students, true);
-                        
-                        const newHash = await calculateDataHash(students);
-                        localStorage.setItem('localBaseDataHash', newHash);
-                        if (cloudLastUpload) localStorage.setItem('lastUploadEvent', cloudLastUpload);
-                        
-                        updateSyncStatus("Synced (Storage)", "success");
+                const doMasterDownload = async (reportStep = null) => {
+                    const dlRes = await downloadMasterBaseDataFromCloud(collegeId, { reportStep, cloudLastUpload });
+                    if (dlRes && dlRes.count > 0) {
                         updateLoaderProgress(72, "Student database saved. Syncing exam sessions...");
-                        
-                        // Rebuild Metadata Registry for Dropdowns (Normalize to Dots)
-                        const sessions = new Set(students.map(s => {
-                            const d = (s.Date || "").trim().replace(/[-/]/g, '.');
-                            return `${d} | ${s.Time}`;
-                        }));
-                        localStorage.setItem('examAllKnownSessions', JSON.stringify(Array.from(sessions)));
                     }
-                } catch (e) {
-                    if (e.name === 'AbortError' || e.code === 'timeout') {
-                        console.warn("⚠️ Storage download timed out (low connectivity). Falling back to local IndexedDB.");
-                        updateSyncStatus("Offline / Cached Mode", "neutral");
-                    } else {
-                        console.warn("⚠️ Storage empty or fetch error, proceeding to Cloud Listener...", e);
+                    return dlRes;
+                };
+
+                if (window._isAppFinalized && isFirebaseCloudUser()) {
+                    await runTrackedCloudSync({
+                        title: 'Downloading Latest Student Database...',
+                        detail: 'Newer student records were detected on Cloud. Downloading update...',
+                        direction: 'download',
+                        downloadBaseData: true
+                    }, doMasterDownload);
+                } else {
+                    try {
+                        updateLoaderProgress(65, "Downloading student database from cloud storage...");
+                        await doMasterDownload((msg) => updateLoaderProgress(68, msg));
+                    } catch (e) {
+                        if (isFirebaseCloudUser()) {
+                            console.warn("⚠️ Storage download interrupted/failed during startup:", e);
+                            recordPendingCloudSync({
+                                downloadBaseData: true,
+                                errorReason: formatCloudSyncErrorReason(e)
+                            });
+                            cloudSyncState.failedOnce = true;
+                            updateSyncStatus("Offline / Cached Mode", "error");
+                        } else {
+                            console.warn("⚠️ Storage empty or fetch error, proceeding to Cloud Listener...", e);
+                        }
                     }
-                } finally {
-                    clearTimeout(fetchTimer);
                 }
             }
 
@@ -2249,7 +2245,11 @@ window.recalcInvigSlots = async function () {
                     
                     if (isRestoring) console.log("🛡️ [Cache Shield]: Bypassing Firestore Cache for integrity...");
                     updateLoaderProgress(78, "Syncing modular session allotments & rooms...");
-                    const sessionSnap = await getDocs(sessionsRef, fetchOptions);
+                    const sessionSnap = await cloudOpWithNetworkGuard(
+                        getDocs(sessionsRef, fetchOptions),
+                        'checking Cloud sessions list',
+                        20000
+                    );
 
                     let cloudMetaFound = false;
                     
@@ -2266,7 +2266,7 @@ window.recalcInvigSlots = async function () {
                         updateLoaderProgress(85, `Processing ${sessionSnap.size} active sessions...`);
                         
                         const { getDoc, deleteDoc, doc } = window.firebase;
-                        let missingStudentsPromises = [];
+                        const sessionsNeedingFetch = [];
                         const localDB = await loadExamDataIDB() || [];
                         const localSessionHashes = JSON.parse(localStorage.getItem('examLocalSessionHashes') || '{}');
                         const localTombstones = JSON.parse(localStorage.getItem('examDeletedSessions') || '{}');
@@ -2305,14 +2305,12 @@ window.recalcInvigSlots = async function () {
                             }
                             
                             // Prevent invigilators from disappearing if they are actively being edited
-                            // We don't have a specific global hasUnsavedInvigilators, but using isAllotmentDirty is a safe proxy 
-                            // because invigilators are tied to the room allotment panel.
                             if (s.invigilatorMapping && !isAllotmentDirty) {
                                 allInvigMapping[sessionKey] = s.invigilatorMapping;
                             }
                             
-                            // 2. Auto-fetch Heavy Students (Tier 2 Session Hash Check)
-                            if (s.meta && s.meta.studentCount > 0) {
+                            // 2. Identify Sessions With Newer Data on Cloud (Tier 2 Session Hash Check)
+                            if (s.meta && s.meta.studentCount > 0 && !isPendingSession) {
                                 const localCount = localDB.filter(stu => stu.Date === s.date && stu.Time === s.time).length;
                                 const cloudSHash = (s.meta && s.meta.sessionHash) || s.sessionHash;
                                 const localSHash = localSessionHashes[sessionKey];
@@ -2322,18 +2320,12 @@ window.recalcInvigSlots = async function () {
                                     : (localCount !== s.meta.studentCount);
 
                                 if (needsFetch) {
-                                    console.log(`📡 [Tier 2 Fetch]: Session "${sessionKey}" updated in cloud (${cloudSHash || 'count diff'}). Fetching fresh records...`);
-                                    const fetchPromise = readSessionStudentsDoc(db, currentCollegeId, docSnap.id)
-                                        .then(fetchedStudents => {
-                                            if (fetchedStudents.length > 0) {
-                                                allStudents.push(...fetchedStudents);
-                                                if (cloudSHash) {
-                                                    localSessionHashes[sessionKey] = cloudSHash;
-                                                }
-                                            }
-                                        })
-                                        .catch(err => console.warn(`⚠️ Session student fetch failed for "${sessionKey}":`, err));
-                                    missingStudentsPromises.push(fetchPromise);
+                                    console.log(`📡 [Tier 2 Fetch]: Session "${sessionKey}" has latest data on Cloud (${cloudSHash || 'count diff'}). Queuing download...`);
+                                    sessionsNeedingFetch.push({
+                                        sessionKey,
+                                        docId: docSnap.id,
+                                        cloudSHash: cloudSHash || null
+                                    });
                                 } else {
                                     if (cloudSHash && !localSHash) {
                                         localSessionHashes[sessionKey] = cloudSHash;
@@ -2365,26 +2357,69 @@ window.recalcInvigSlots = async function () {
                         localStorage.setItem('examHistoricalMeta', JSON.stringify(allHistoricalMeta));
                         // ----------------------------------------------------------
 
-                        if (missingStudentsPromises.length > 0) await Promise.allSettled(missingStudentsPromises);
+                        if (sessionsNeedingFetch.length > 0) {
+                            const persistDownloadedSessions = async () => {
+                                if (allStudents.length === 0) return;
+                                const updatedSessions = new Set(allStudents.map(s => `${s.Date} | ${s.Time}`));
+                                const currentLocal = await loadExamDataIDB() || localDB;
+                                const keptLocal = currentLocal.filter(s => !updatedSessions.has(`${s.Date} | ${s.Time}`));
+                                const merged = [...keptLocal, ...allStudents];
+                                allStudentData = merged;
+                                await saveExamDataIDB(merged, true);
+                                try {
+                                    localStorage.setItem('examLocalSessionHashes', JSON.stringify(localSessionHashes));
+                                } catch(_) {}
+                                console.log(`🛡️ [Live Sync]: Session-Aware Merge Complete. Cleansed and synced ${allStudents.length} records.`);
+                            };
 
-                        
-                        // 🛡️ [RESURRECTION FIX]: Session-Aware Merge
-                        if (allStudents.length > 0) {
-                            // 1. Identify which sessions are actually being updated from the cloud
-                            const updatedSessions = new Set(allStudents.map(s => `${s.Date} | ${s.Time}`));
+                            const downloadSessionsTask = async (reportStep = null) => {
+                                try {
+                                    for (let idx = 0; idx < sessionsNeedingFetch.length; idx++) {
+                                        const item = sessionsNeedingFetch[idx];
+                                        const pct = Math.round(((idx + 1) / sessionsNeedingFetch.length) * 85);
+                                        reportStep?.(`Downloading session ${idx + 1}/${sessionsNeedingFetch.length}: ${item.sessionKey}...`, pct);
+                                        const fetchedStudents = await readSessionStudentsDoc(db, currentCollegeId, item.docId, { reportStep });
+                                        if (fetchedStudents.length > 0) {
+                                            allStudents.push(...fetchedStudents);
+                                            if (item.cloudSHash) {
+                                                localSessionHashes[item.sessionKey] = item.cloudSHash;
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    if (allStudents.length > 0) {
+                                        await persistDownloadedSessions();
+                                    }
+                                }
+                            };
 
-                            // 2. Filter localDB: Keep everything EXCEPT the sessions we are about to refresh
-                            // This ensures that deleted students STAY deleted because they aren't in the cloud update.
-                            const keptLocal = localDB.filter(s => {
-                                const sessionKey = `${s.Date} | ${s.Time}`;
-                                return !updatedSessions.has(sessionKey);
-                            });
-
-                            // 3. Merge the fresh session data into the clean local database
-                            const merged = [...keptLocal, ...allStudents];
-                            allStudentData = merged;
-                            await saveExamDataIDB(merged, true); 
-                            console.log(`🛡️ [Live Sync]: Session-Aware Merge Complete. Cleansed and synced ${allStudents.length} records.`);
+                            if (window._isAppFinalized && isFirebaseCloudUser()) {
+                                await runTrackedCloudSync({
+                                    title: 'Downloading Latest Session Data...',
+                                    detail: `Fetching updated records for ${sessionsNeedingFetch.length} session(s) from Cloud.`,
+                                    direction: 'download',
+                                    downloadSessions: sessionsNeedingFetch.map(x => x.sessionKey)
+                                }, downloadSessionsTask);
+                            } else {
+                                try {
+                                    await downloadSessionsTask((msg) => updateLoaderProgress(88, msg));
+                                } catch (dlErr) {
+                                    if (isFirebaseCloudUser()) {
+                                        console.warn("⚠️ Session download interrupted during startup:", dlErr);
+                                        const downloadedSet = new Set(allStudents.map(s => `${s.Date} | ${s.Time}`));
+                                        const failedKeys = sessionsNeedingFetch
+                                            .map(x => x.sessionKey)
+                                            .filter(sk => !downloadedSet.has(sk));
+                                        if (failedKeys.length > 0) {
+                                            recordPendingCloudSync({
+                                                downloadSessions: failedKeys,
+                                                errorReason: formatCloudSyncErrorReason(dlErr)
+                                            });
+                                            cloudSyncState.failedOnce = true;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     } else {
                         console.log("⚠️ Cloud sessions clean. Checking for local metadata fallback...");
@@ -2575,16 +2610,26 @@ loadInitialData();
 
 
 // Shared reader for V2 session_students (handles both inline and chunked payloads)
-async function readSessionStudentsDoc(db, cid, docId) {
+async function readSessionStudentsDoc(db, cid, docId, options = {}) {
     if (!db || !cid || !docId || !window.firebase) return [];
     const { getDoc, doc } = window.firebase;
-    const studentDoc = await getDoc(doc(db, 'colleges', cid, 'session_students', docId));
+    const studentDoc = await cloudOpWithNetworkGuard(
+        getDoc(doc(db, 'colleges', cid, 'session_students', docId)),
+        `checking student records (${docId})`,
+        20000
+    );
     if (!studentDoc.exists()) return [];
     const data = studentDoc.data();
     if (data.isChunked) {
         let fullPayload = "";
-        for (let i = 0; i < (data.totalChunks || 0); i++) {
-            const chunkSnap = await getDoc(doc(db, 'colleges', cid, 'session_students', `${docId}_chunk_${i}`));
+        const totalChunks = data.totalChunks || 0;
+        for (let i = 0; i < totalChunks; i++) {
+            options.reportStep?.(`Downloading batch ${i + 1}/${totalChunks} (${docId})...`, 25 + Math.round(((i + 1) / Math.max(1, totalChunks)) * 60));
+            const chunkSnap = await cloudOpWithNetworkGuard(
+                getDoc(doc(db, 'colleges', cid, 'session_students', `${docId}_chunk_${i}`)),
+                `downloading student batch ${i + 1}/${totalChunks} (${docId})`,
+                25000
+            );
             if (chunkSnap.exists()) fullPayload += chunkSnap.data().payload;
         }
         if (!fullPayload) return [];
@@ -2594,29 +2639,26 @@ async function readSessionStudentsDoc(db, cid, docId) {
     return Array.isArray(data.students) ? data.students : [];
 }
 
-// ⚡ ON-DEMAND PAST EXAM FETCH ENGINE
-window.fetchHeavyDataOnDemand = async function(sessionKey) {
-    if (!sessionKey || !window.currentCollegeId) return;
+// ⚡ ON-DEMAND PAST EXAM FETCH ENGINE (Runs guarded download ONLY when local data missing & user has Cloud)
+window.fetchHeavyDataOnDemand = async function(sessionKey, options = {}) {
+    if (!sessionKey || !isFirebaseCloudUser()) return;
     
     const [date, time] = sessionKey.split(' | ');
-    // Skip if we already downloaded it previously
-    const hasLocals = allStudentData.some(s => s.Date === date.trim() && s.Time === time.trim());
-    if (hasLocals) return; 
+    const hasLocals = !options.forceDownload && allStudentData.some(s => s.Date === (date || '').trim() && s.Time === (time || '').trim());
+    if (hasLocals) return { ok: true, cached: true };
 
-    // Generate accurate ID using the same function as syncSessionToCloud
     const sessionIdStr = generateSessionId(sessionKey);
-
     updateSyncStatus("Downloading Past Exam Archive...", "neutral");
-    try {
+
+    const performOnDemandDownload = async (reportStep = null) => {
         const { getDoc, doc, db, collection, query, orderBy, getDocs } = window.firebase;
-        
+        const cid = getActiveCollegeId();
         console.log(`📡 Fetching historical data for ID: [${sessionIdStr}]`);
 
-        const freshStudents = await readSessionStudentsDoc(db, currentCollegeId, sessionIdStr);
-        
+        reportStep?.(`Checking Cloud records for ${sessionKey}...`, 20);
+        const freshStudents = await readSessionStudentsDoc(db, cid, sessionIdStr, { reportStep });
+
         if (freshStudents.length > 0) {
-            
-            // --- 🛡️ NEW: DEDUPLICATION SHIELD to block parallel-click bugs ---
             const getSmartSessionKey = (d, t) => {
                 const dNorm = (d || "").replace(/[./-]/g, '');
                 const tUpper = (t || "").toUpperCase();
@@ -2627,72 +2669,96 @@ window.fetchHeavyDataOnDemand = async function(sessionKey) {
                 return `${dNorm}_${isAN ? 'AFTERNOON' : 'MORNING'}`;
             };
 
+            const targetSmartKey = getSmartSessionKey((date || '').trim(), (time || '').trim());
+            const baseList = options.forceDownload
+                ? allStudentData.filter(s => getSmartSessionKey(s.Date, s.Time) !== targetSmartKey)
+                : allStudentData;
+
             const uniqueMap = new Map();
-            [...allStudentData, ...freshStudents].forEach(s => {
+            [...baseList, ...freshStudents].forEach(s => {
                 const regNo = getRegNo(s);
                 const uKey = `${regNo}_${getSmartSessionKey(s.Date, s.Time)}`;
-                
                 if (regNo && !uniqueMap.has(uKey)) {
                     uniqueMap.set(uKey, s);
                 }
             });
-            
-            allStudentData = Array.from(uniqueMap.values());
-            // -----------------------------------------------------------------
 
-            jsonDataStore.innerHTML = JSON.stringify(allStudentData); // Sync the store
+            allStudentData = Array.from(uniqueMap.values());
+            if (typeof jsonDataStore !== 'undefined' && jsonDataStore) {
+                jsonDataStore.innerHTML = JSON.stringify(allStudentData);
+            }
             await saveExamDataIDB(allStudentData, false, true);
             if (typeof disable_edit_data_tab === 'function') disable_edit_data_tab(false);
             if (typeof updateDashboard === 'function') updateDashboard();
-
-            // Do NOT rebuild dropdowns here — selections would be lost.
-            // Each tab's change handler is responsible for rendering after this returns.
             updateSyncStatus("Past Exam Ready!", "success");
-
-        } else {
-             // 🛡️ SMART FALLBACK: Search older Firebase locations before giving up
-             console.log("⚠️ V2 Session Students empty. Checking original session document...");
-             updateSyncStatus("Checking Session Archive...", "neutral");
-             
-             const baseDoc = await getDoc(doc(db, 'colleges', currentCollegeId, 'sessions', sessionIdStr));
-             
-             if (baseDoc.exists() && baseDoc.data().students) {
-                 const students = baseDoc.data().students;
-                 allStudentData = [...allStudentData, ...students];
-                 await saveExamDataIDB(allStudentData, false, true);
-                 if (typeof disable_edit_data_tab === 'function') disable_edit_data_tab(false);
-                 if (typeof updateDashboard === 'function') updateDashboard();
-                 updateSyncStatus("Restored from Legacy V2!", "success");
-                 return;
-             }
-
-             // LAST STAND: Check V1 Chunks
-             console.log("⚠️ Still empty. Checking V1 Chunks...");
-             const chunksRef = collection(db, "colleges", currentCollegeId, "data");
-             const q = query(chunksRef, orderBy("index"));
-             const chunkSnap = await getDocs(q);
-             
-             if (!chunkSnap.empty) {
-                 let fullPayload = "";
-                 chunkSnap.forEach(d => { if(d.id.startsWith("chunk_")) fullPayload += d.data().payload; });
-                 if (fullPayload) {
-                     const bulkData = JSON.parse(fullPayload);
-                     if (bulkData.examBaseData) {
-                         const students = JSON.parse(bulkData.examBaseData);
-                         allStudentData = [...allStudentData, ...students];
-                         await saveExamDataIDB(allStudentData, false, true);
-                         if (typeof disable_edit_data_tab === 'function') disable_edit_data_tab(false);
-                         if (typeof updateDashboard === 'function') updateDashboard();
-                         updateSyncStatus("Restored from V1 Archive!", "success");
-                         return;
-                     }
-                 }
-             }
-
-             updateSyncStatus("No Master Data Found in Firebase", "error");
+            return { ok: true, count: freshStudents.length };
         }
+
+        // Legacy V2 fallback
+        reportStep?.(`Checking session archive (${sessionKey})...`, 55);
+        updateSyncStatus("Checking Session Archive...", "neutral");
+        const baseDoc = await cloudOpWithNetworkGuard(
+            getDoc(doc(db, 'colleges', cid, 'sessions', sessionIdStr)),
+            `checking legacy session archive (${sessionKey})`,
+            20000
+        );
+
+        if (baseDoc.exists() && baseDoc.data().students) {
+            const students = baseDoc.data().students;
+            allStudentData = [...allStudentData, ...students];
+            await saveExamDataIDB(allStudentData, false, true);
+            if (typeof disable_edit_data_tab === 'function') disable_edit_data_tab(false);
+            if (typeof updateDashboard === 'function') updateDashboard();
+            updateSyncStatus("Restored from Legacy V2!", "success");
+            return { ok: true, count: students.length };
+        }
+
+        // V1 chunks fallback
+        reportStep?.(`Checking V1 Cloud chunks (${sessionKey})...`, 75);
+        const chunksRef = collection(db, "colleges", cid, "data");
+        const q = query(chunksRef, orderBy("index"));
+        const chunkSnap = await cloudOpWithNetworkGuard(
+            getDocs(q),
+            `checking V1 cloud chunks (${sessionKey})`,
+            20000
+        );
+
+        if (!chunkSnap.empty) {
+            let fullPayload = "";
+            chunkSnap.forEach(d => { if (d.id.startsWith("chunk_")) fullPayload += d.data().payload; });
+            if (fullPayload) {
+                const bulkData = JSON.parse(fullPayload);
+                if (bulkData.examBaseData) {
+                    const students = JSON.parse(bulkData.examBaseData);
+                    allStudentData = [...allStudentData, ...students];
+                    await saveExamDataIDB(allStudentData, false, true);
+                    if (typeof disable_edit_data_tab === 'function') disable_edit_data_tab(false);
+                    if (typeof updateDashboard === 'function') updateDashboard();
+                    updateSyncStatus("Restored from V1 Archive!", "success");
+                    return { ok: true, count: students.length };
+                }
+            }
+        }
+
+        updateSyncStatus("No Master Data Found in Firebase", "error");
+        return { ok: true, empty: true };
+    };
+
+    if (!options.silentTracked && cloudSyncState.activeTrackedDepth === 0) {
+        return await runTrackedCloudSync({
+            title: 'Downloading Session Data from Cloud...',
+            detail: `Fetching student records for ${sessionKey}. Please keep this tab open.`,
+            direction: 'download',
+            downloadSessions: [sessionKey]
+        }, performOnDemandDownload);
+    }
+
+    try {
+        return await performOnDemandDownload(options.reportStep || null);
     } catch (e) {
         console.error("Fetch past exam heavy data error:", e);
+        if (options.throwOnError || cloudSyncState.activeTrackedDepth > 0) throw e;
+        return { ok: false, error: e };
     }
 };
 
@@ -2904,6 +2970,8 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         currentStepReporter: null,
         sessions: new Map(), // sessionKey -> { skipStaffSync: boolean, publicSeating: boolean, allotmentPending: boolean }
         sections: new Set(), // 'settings' | 'ops' | 'allocation' | 'staff' | 'baseData'
+        downloadBaseData: false,
+        downloadSessions: new Set(), // sessionKeys whose latest cloud data needs download
         lastError: '',
         lastFailedAt: 0
     };
@@ -2917,8 +2985,16 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
     }
     window.isFirebaseCloudUser = isFirebaseCloudUser;
 
-    function hasPendingCloudSyncs() {
+    function hasUploadPendingSyncs() {
         return cloudSyncState.sessions.size > 0 || cloudSyncState.sections.size > 0;
+    }
+
+    function hasDownloadPendingSyncs() {
+        return Boolean(cloudSyncState.downloadBaseData) || cloudSyncState.downloadSessions.size > 0;
+    }
+
+    function hasPendingCloudSyncs() {
+        return hasUploadPendingSyncs() || hasDownloadPendingSyncs();
     }
     window.hasPendingCloudSyncs = hasPendingCloudSyncs;
 
@@ -2950,7 +3026,9 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                     skipStaffSync: Boolean(meta?.skipStaffSync),
                     publicSeating: Boolean(meta?.publicSeating),
                     allotmentPending: Boolean(meta?.allotmentPending)
-                }))
+                })),
+                downloadBaseData: Boolean(cloudSyncState.downloadBaseData),
+                downloadSessions: Array.from(cloudSyncState.downloadSessions)
             };
             localStorage.setItem(PENDING_CLOUD_SYNC_KEY, JSON.stringify(payload));
         } catch (e) {
@@ -2962,6 +3040,8 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         const cid = collegeId || getActiveCollegeId();
         cloudSyncState.sessions.clear();
         cloudSyncState.sections.clear();
+        cloudSyncState.downloadBaseData = false;
+        cloudSyncState.downloadSessions.clear();
         cloudSyncState.failedOnce = false;
         cloudSyncState.lastError = '';
         cloudSyncState.lastFailedAt = 0;
@@ -2991,6 +3071,12 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                             }
                         }
                     });
+                    if (parsed.downloadBaseData) {
+                        cloudSyncState.downloadBaseData = true;
+                    }
+                    (parsed.downloadSessions || []).forEach(sk => {
+                        if (sk) cloudSyncState.downloadSessions.add(sk);
+                    });
                     if (hasPendingCloudSyncs()) {
                         cloudSyncState.failedOnce = true;
                         cloudSyncState.lastError = parsed.lastError || 'Previous sync did not finish.';
@@ -3004,7 +3090,7 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
 
         if (cloudSyncState.failedOnce && hasPendingCloudSyncs()) {
             renderCloudSyncTopBanner('failed');
-            if (navigator.onLine) {
+            if (navigator.onLine && window._isAppFinalized) {
                 scheduleAutoRetryPendingCloudSync(1200);
             }
         } else {
@@ -3019,6 +3105,8 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         }
         cloudSyncState.sessions.clear();
         cloudSyncState.sections.clear();
+        cloudSyncState.downloadBaseData = false;
+        cloudSyncState.downloadSessions.clear();
         cloudSyncState.failedOnce = false;
         cloudSyncState.activeTrackedDepth = 0;
         cloudSyncState.isRetrying = false;
@@ -3027,7 +3115,7 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         renderCloudSyncTopBanner('hidden');
     }
 
-    function recordPendingCloudSync({ sessions = [], sections = [], errorReason = '' } = {}) {
+    function recordPendingCloudSync({ sessions = [], sections = [], downloadBaseData = false, downloadSessions = [], errorReason = '' } = {}) {
         (sessions || []).forEach(entry => {
             if (!entry) return;
             const sk = typeof entry === 'string' ? entry : entry.sessionKey;
@@ -3050,6 +3138,12 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
             if (sec && sec !== 'slots' && sec !== 'heavy') {
                 cloudSyncState.sections.add(sec);
             }
+        });
+        if (downloadBaseData) {
+            cloudSyncState.downloadBaseData = true;
+        }
+        (downloadSessions || []).forEach(sk => {
+            if (sk) cloudSyncState.downloadSessions.add(sk);
         });
         if (errorReason) cloudSyncState.lastError = errorReason;
         cloudSyncState.lastFailedAt = Date.now();
@@ -3093,8 +3187,11 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         return err.message || String(err);
     }
 
-    async function cloudOpWithNetworkGuard(operationFnOrPromise, stepLabel = 'Cloud upload', timeoutMs = 20000) {
+    async function cloudOpWithNetworkGuard(operationFnOrPromise, stepLabel = 'Cloud upload', timeoutMs = 20000, abortController = null) {
         if (!navigator.onLine) {
+            if (abortController && typeof abortController.abort === 'function') {
+                try { abortController.abort(); } catch (_) {}
+            }
             throw makeCloudSyncError(`No internet connection during ${stepLabel}.`, 'CLOUD_OFFLINE');
         }
 
@@ -3103,6 +3200,9 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
 
         const offlinePromise = new Promise((_, reject) => {
             onOffline = () => {
+                if (abortController && typeof abortController.abort === 'function') {
+                    try { abortController.abort(); } catch (_) {}
+                }
                 reject(makeCloudSyncError(`Connectivity lost halfway during ${stepLabel}.`, 'CLOUD_CONNECTION_LOST'));
             };
             window.addEventListener('offline', onOffline, { once: true });
@@ -3110,6 +3210,9 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
 
         const timeoutPromise = new Promise((_, reject) => {
             timerId = setTimeout(() => {
+                if (abortController && typeof abortController.abort === 'function') {
+                    try { abortController.abort(); } catch (_) {}
+                }
                 reject(makeCloudSyncError(`Timed out while ${stepLabel}.`, 'CLOUD_TIMEOUT'));
             }, timeoutMs);
         });
@@ -3234,6 +3337,12 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         cloudSyncState.sessions.forEach((meta, sk) => {
             parts.push(meta?.allotmentPending ? `Room Allotment (${sk})` : `Session (${sk})`);
         });
+        if (cloudSyncState.downloadBaseData) {
+            parts.push('Download Student Database');
+        }
+        cloudSyncState.downloadSessions.forEach(sk => {
+            parts.push(`Download Session (${sk})`);
+        });
         return parts;
     }
 
@@ -3269,7 +3378,8 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         const retryBtn = document.getElementById('cloud-sync-top-retry-btn');
 
         const pendingList = describePendingCloudItems();
-        const totalPending = cloudSyncState.sections.size + cloudSyncState.sessions.size;
+        const totalPending = cloudSyncState.sections.size + cloudSyncState.sessions.size + (cloudSyncState.downloadBaseData ? 1 : 0) + cloudSyncState.downloadSessions.size;
+        const downloadOnlyPending = hasDownloadPendingSyncs() && !hasUploadPendingSyncs();
 
         if (mode === 'syncing') {
             banner.className = 'shrink-0 w-full z-40 relative bg-indigo-50 border-b border-indigo-300 text-indigo-950 shadow-md transition-colors duration-200';
@@ -3278,13 +3388,13 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 iconEl.className = 'w-7 h-7 rounded-full bg-indigo-100 text-indigo-600 flex items-center justify-center shrink-0 shadow-sm';
                 iconEl.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" class="w-4 h-4 animate-spin"><path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" /></svg>`;
             }
-            if (titleEl) titleEl.textContent = 'Syncing Pending Data to Cloud...';
+            if (titleEl) titleEl.textContent = downloadOnlyPending ? 'Downloading Latest Data from Cloud...' : 'Syncing Pending Data to Cloud...';
             if (countEl) {
                 countEl.textContent = totalPending > 0 ? `${totalPending} syncing` : 'Syncing';
                 countEl.className = 'text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-600 text-white animate-pulse';
             }
             if (detailEl) {
-                detailEl.textContent = customText || (pendingList.length ? `Uploading: ${pendingList.slice(0, 3).join(', ')}` : 'Uploading changes to Firebase Cloud...');
+                detailEl.textContent = customText || (pendingList.length ? `Syncing: ${pendingList.slice(0, 3).join(', ')}` : 'Synchronizing with Firebase Cloud...');
                 detailEl.className = 'text-[11px] font-semibold text-indigo-800 truncate';
             }
             if (retryBtn) {
@@ -3309,7 +3419,7 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 countEl.className = 'text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-600 text-white';
             }
             if (detailEl) {
-                detailEl.textContent = customText || 'Pending local changes have been uploaded and portals are up to date.';
+                detailEl.textContent = customText || 'Cloud data is up to date and portals are synchronized.';
                 detailEl.className = 'text-[11px] font-semibold text-emerald-800 truncate';
             }
             if (retryBtn) {
@@ -3335,16 +3445,22 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
             iconEl.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" class="w-4 h-4"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126ZM12 15.75h.007v.008H12v-.008Z" /></svg>`;
         }
         if (titleEl) {
-            titleEl.textContent = isOfflineNow
-                ? 'No Internet — Cloud Sync Paused (Saved Locally)'
-                : 'Cloud Sync Incomplete — Saved Locally Only';
+            if (isOfflineNow) {
+                titleEl.textContent = downloadOnlyPending
+                    ? 'No Internet — Latest Cloud Data Waiting to Download'
+                    : 'No Internet — Cloud Sync Paused (Saved Locally)';
+            } else {
+                titleEl.textContent = downloadOnlyPending
+                    ? 'Cloud Download Incomplete — Using Cached Data'
+                    : 'Cloud Sync Incomplete — Saved Locally Only';
+            }
         }
         if (countEl) {
             countEl.textContent = `${Math.max(1, totalPending)} pending`;
             countEl.className = 'text-[10px] font-bold px-2 py-0.5 rounded-full bg-red-600 text-white';
         }
         if (detailEl) {
-            const pendingSummary = pendingList.length > 0 ? `Pending: ${pendingList.slice(0, 3).join(', ')}${pendingList.length > 3 ? ` (+${pendingList.length - 3} more)` : ''}` : 'Changes need Cloud sync';
+            const pendingSummary = pendingList.length > 0 ? `Pending: ${pendingList.slice(0, 3).join(', ')}${pendingList.length > 3 ? ` (+${pendingList.length - 3} more)` : ''}` : 'Cloud data needs sync';
             const reasonPart = cloudSyncState.lastError ? ` (${cloudSyncState.lastError})` : '';
             detailEl.textContent = `${pendingSummary}${reasonPart}. Will auto-retry when online.`;
             detailEl.className = 'text-[11px] font-medium text-amber-900/90 truncate';
@@ -3372,6 +3488,58 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         }, delayMs);
     }
 
+    async function downloadMasterBaseDataFromCloud(collegeId, { reportStep = null, cloudLastUpload = '' } = {}) {
+        const cid = collegeId || getActiveCollegeId();
+        if (!cid || !window.firebase) return { ok: true, empty: true };
+
+        const { storage, ref, getDownloadURL } = window.firebase;
+        updateSyncStatus("Checking Firebase Storage...", "neutral");
+        reportStep?.("Locating latest student database on Cloud...", 25);
+
+        const storageRef = ref(storage, `colleges/${cid}/data/examBaseData.json`);
+        let url;
+        try {
+            url = await cloudOpWithNetworkGuard(
+                getDownloadURL(storageRef),
+                'locating student database on Cloud',
+                15000
+            );
+        } catch (err) {
+            if (err && (err.code === 'storage/object-not-found' || /object-not-found/i.test(err.message || ''))) {
+                return { ok: true, empty: true };
+            }
+            throw err;
+        }
+
+        const controller = new AbortController();
+        reportStep?.("Downloading student database from Cloud...", 55);
+        const students = await cloudOpWithNetworkGuard(async () => {
+            const response = await fetch(url, { signal: controller.signal });
+            if (!response.ok) {
+                throw makeCloudSyncError(`Cloud Storage download failed (HTTP ${response.status}).`, 'CLOUD_HTTP_ERROR');
+            }
+            return await response.json();
+        }, 'downloading student database from Cloud', 45000, controller);
+
+        if (Array.isArray(students) && students.length > 0) {
+            allStudentData = students;
+            if (typeof saveExamDataIDB === 'function') {
+                await saveExamDataIDB(students, true);
+            }
+            const newHash = await calculateDataHash(students);
+            localStorage.setItem('localBaseDataHash', newHash);
+            if (cloudLastUpload) localStorage.setItem('lastUploadEvent', cloudLastUpload);
+
+            const sessions = new Set(students.map(s => {
+                const d = (s.Date || "").trim().replace(/[-/]/g, '.');
+                return `${d} | ${s.Time}`;
+            }));
+            localStorage.setItem('examAllKnownSessions', JSON.stringify(Array.from(sessions)));
+            updateSyncStatus("Synced (Storage)", "success");
+        }
+        return { ok: true, count: Array.isArray(students) ? students.length : 0 };
+    }
+
     async function retryPendingCloudSyncs({ trigger = 'manual', showAlertOnFailure = false } = {}) {
         if (!isFirebaseCloudUser()) return { ok: true, skipped: true };
         if (cloudSyncState.isRetrying) return { ok: true, alreadyRunning: true };
@@ -3387,8 +3555,9 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 forceTopBar: true,
                 autoFlushRemaining: false,
                 showAlertOnFailure: trigger === 'manual' || showAlertOnFailure,
+                direction: (hasDownloadPendingSyncs() && !hasUploadPendingSyncs()) ? 'download' : 'upload',
                 title: 'Re-syncing Pending Cloud Data...',
-                initialStep: 'Uploading pending local changes...'
+                initialStep: 'Checking pending uploads & downloads...'
             }, async (reportStep) => {
                 const sectionOrder = ['settings', 'ops', 'allocation', 'staff', 'baseData'];
                 const pendingSections = Array.from(cloudSyncState.sections).sort((a, b) => {
@@ -3397,23 +3566,26 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                     return (idxA === -1 ? 99 : idxA) - (idxB === -1 ? 99 : idxB);
                 });
                 const pendingSessions = Array.from(cloudSyncState.sessions.entries());
-                const totalSteps = pendingSections.length + pendingSessions.length;
+                const pendingDlBase = Boolean(cloudSyncState.downloadBaseData);
+                const pendingDlSessions = Array.from(cloudSyncState.downloadSessions);
+                const totalSteps = pendingSections.length + pendingSessions.length + (pendingDlBase ? 1 : 0) + pendingDlSessions.length;
                 let completedSteps = 0;
+                let downloadedAny = false;
 
                 for (const sec of pendingSections) {
                     completedSteps++;
-                    reportStep(`Syncing ${sec} (${completedSteps}/${totalSteps})...`, Math.round((completedSteps / Math.max(1, totalSteps)) * 85));
+                    reportStep(`Uploading ${sec} (${completedSteps}/${totalSteps})...`, Math.round((completedSteps / Math.max(1, totalSteps)) * 80));
                     await syncDataToCloud(sec, null, { silent: true, throwOnError: true, reportStep });
                     clearPendingCloudSection(sec);
                 }
 
                 for (const [sk, meta] of pendingSessions) {
                     completedSteps++;
-                    reportStep(`Syncing session ${sk} (${completedSteps}/${totalSteps})...`, Math.round((completedSteps / Math.max(1, totalSteps)) * 90));
+                    reportStep(`Uploading session ${sk} (${completedSteps}/${totalSteps})...`, Math.round((completedSteps / Math.max(1, totalSteps)) * 85));
                     await syncSessionToCloud(sk, Boolean(meta?.skipStaffSync), { silent: true, throwOnError: true, reportStep });
 
                     if (meta?.publicSeating) {
-                        reportStep(`Publishing public hall seating (${sk})...`, Math.round((completedSteps / Math.max(1, totalSteps)) * 95));
+                        reportStep(`Publishing public hall seating (${sk})...`, Math.round((completedSteps / Math.max(1, totalSteps)) * 90));
                         let allAllotments = {};
                         let allScribeAllotments = {};
                         try {
@@ -3436,6 +3608,40 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                         if (typeof updateAllotmentDisplay === 'function') updateAllotmentDisplay();
                     }
                 }
+
+                if (pendingDlBase) {
+                    completedSteps++;
+                    reportStep(`Downloading latest student database (${completedSteps}/${totalSteps})...`, Math.round((completedSteps / Math.max(1, totalSteps)) * 92));
+                    await downloadMasterBaseDataFromCloud(getActiveCollegeId(), { reportStep });
+                    cloudSyncState.downloadBaseData = false;
+                    persistPendingCloudSyncState();
+                    downloadedAny = true;
+                }
+
+                for (const sk of pendingDlSessions) {
+                    completedSteps++;
+                    reportStep(`Downloading session ${sk} (${completedSteps}/${totalSteps})...`, Math.round((completedSteps / Math.max(1, totalSteps)) * 95));
+                    if (typeof window.fetchHeavyDataOnDemand === 'function') {
+                        await window.fetchHeavyDataOnDemand(sk, {
+                            silentTracked: true,
+                            throwOnError: true,
+                            forceDownload: true,
+                            reportStep
+                        });
+                    }
+                    cloudSyncState.downloadSessions.delete(sk);
+                    persistPendingCloudSyncState();
+                    downloadedAny = true;
+                }
+
+                if (downloadedAny) {
+                    if (typeof disable_edit_data_tab === 'function') disable_edit_data_tab(false);
+                    if (typeof disable_room_allotment_tab === 'function') disable_room_allotment_tab(false);
+                    if (typeof populateAllExamDropdowns === 'function') populateAllExamDropdowns();
+                    if (typeof updateDashboard === 'function') updateDashboard();
+                    if (typeof updateAllotmentDisplay === 'function') updateAllotmentDisplay();
+                    if (typeof renderInvigilationPanel === 'function') renderInvigilationPanel();
+                }
             });
             return res;
         } finally {
@@ -3443,6 +3649,24 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         }
     }
     window.retryPendingCloudSyncs = retryPendingCloudSyncs;
+
+    window._onAfterAppFinalizedSyncCheck = () => {
+        if (!isFirebaseCloudUser()) return;
+        if (cloudSyncState.failedOnce && hasPendingCloudSyncs()) {
+            renderCloudSyncTopBanner('failed');
+            if (!window._shownStartupSyncFailAlert) {
+                window._shownStartupSyncFailAlert = true;
+                const reason = cloudSyncState.lastError || 'Could not reach Firebase Cloud during startup.';
+                UiModal.alert(
+                    'Cloud Sync Incomplete',
+                    `⚠️ Some latest Cloud data could not finish downloading:\n${reason}\n\nYou are viewing cached local data. A top retry bar is active and will automatically download updates when connectivity returns.`
+                );
+            }
+            if (navigator.onLine && !cloudSyncState.isRetrying) {
+                scheduleAutoRetryPendingCloudSync(600);
+            }
+        }
+    };
 
     async function runTrackedCloudSync(opts, asyncFn) {
         if (typeof opts === 'function') {
@@ -3476,11 +3700,14 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         await prevChain.catch(() => {});
 
         const useTopBarMode = Boolean(cloudSyncState.failedOnce || opts.forceTopBar);
+        const isDownload = opts.direction === 'download' || Boolean(opts.isDownload);
         cloudSyncState.activeTrackedDepth++;
         window._isTrackedCloudSyncRunning = true;
 
-        const title = opts.title || 'Syncing to Cloud...';
-        const detail = opts.detail || 'Uploading your changes to Firebase Cloud. Please keep this tab open.';
+        const title = opts.title || (isDownload ? 'Downloading Latest Cloud Data...' : 'Syncing to Cloud...');
+        const detail = opts.detail || (isDownload
+            ? 'Fetching updated exam records from Firebase Cloud. Please wait.'
+            : 'Uploading your changes to Firebase Cloud. Please keep this tab open.');
 
         const reportStep = (stepText, pct, detailText) => {
             if (useTopBarMode) {
@@ -3514,6 +3741,14 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
             if (Array.isArray(opts.pendingSections)) {
                 opts.pendingSections.forEach(sec => clearPendingCloudSection(sec));
             }
+            if (opts.downloadBaseData) {
+                cloudSyncState.downloadBaseData = false;
+                persistPendingCloudSyncState();
+            }
+            if (Array.isArray(opts.downloadSessions)) {
+                opts.downloadSessions.forEach(sk => { if (sk) cloudSyncState.downloadSessions.delete(sk); });
+                persistPendingCloudSyncState();
+            }
 
             if (hasPendingCloudSyncs()) {
                 if (!useTopBarMode) {
@@ -3543,6 +3778,8 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
             recordPendingCloudSync({
                 sessions: opts.pendingSessions || [],
                 sections: opts.pendingSections || [],
+                downloadBaseData: Boolean(opts.downloadBaseData),
+                downloadSessions: opts.downloadSessions || [],
                 errorReason: reason
             });
             cloudSyncState.failedOnce = true;
@@ -3554,8 +3791,10 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
 
             if (wasFirstFailure || opts.showAlertOnFailure) {
                 await UiModal.alert(
-                    'Cloud Sync Failed',
-                    `⚠️ Could not complete Cloud sync:\n${reason}\n\nYour changes are saved locally on this device, so your work is safe — however Cloud & Student/Invigilation portals could not be updated yet.\n\nA top retry bar is now visible and will automatically sync when internet returns.`
+                    isDownload ? 'Cloud Download Failed' : 'Cloud Sync Failed',
+                    isDownload
+                        ? `⚠️ Could not download latest data from Cloud:\n${reason}\n\nCached local data remains available. A top retry bar is now visible and will automatically download the update when internet returns.`
+                        : `⚠️ Could not complete Cloud sync:\n${reason}\n\nYour changes are saved locally on this device, so your work is safe — however Cloud & Student/Invigilation portals could not be updated yet.\n\nA top retry bar is now visible and will automatically sync when internet returns.`
                 );
             }
             return { ok: false, error: err, reason };
@@ -3567,6 +3806,7 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         }
     }
     window.runTrackedCloudSync = runTrackedCloudSync;
+    window.cloudOpWithNetworkGuard = cloudOpWithNetworkGuard;
 
     const cloudRetryBtnEl = document.getElementById('cloud-sync-top-retry-btn');
     if (cloudRetryBtnEl && !cloudRetryBtnEl.dataset.retryBound) {
@@ -21990,102 +22230,138 @@ window.handlePythonExtraction = async function (jsonString) {
         const knownSet = new Set(knownRegistry);
         let restoredStudentsCount = 0;
 
-        for (const sessionKey of selectedKeys) {
-            const orphan = (window._cachedOrphanSessions || []).find(o => o.sessionKey === sessionKey);
-            if (!orphan) continue;
+        let restoreSyncOk = true;
+        const hasCloudArchiveDownload = selectedKeys.some(sk => {
+            const orphan = (window._cachedOrphanSessions || []).find(o => o.sessionKey === sk);
+            return Boolean(orphan && orphan.cloudPath);
+        });
 
-            const datePart = orphan.date;
-            const timePart = orphan.time;
+        const executeRestoreSteps = async (reportStep = null) => {
+            for (let idx = 0; idx < selectedKeys.length; idx++) {
+                const sessionKey = selectedKeys[idx];
+                const orphan = (window._cachedOrphanSessions || []).find(o => o.sessionKey === sessionKey);
+                if (!orphan) continue;
 
-            if (orphan.cloudPath && window.firebase && window.firebase.storage) {
-                try {
+                const datePart = orphan.date;
+                const timePart = orphan.time;
+
+                if (orphan.cloudPath && window.firebase && window.firebase.storage) {
+                    reportStep?.(`Downloading cloud archive (${idx + 1}/${selectedKeys.length}): ${sessionKey}...`, 20 + Math.round(((idx + 1) / Math.max(1, selectedKeys.length)) * 35));
                     const { storage, ref, getDownloadURL } = window.firebase;
                     const fileRef = ref(storage, orphan.cloudPath);
-                    const url = await getDownloadURL(fileRef);
-                    const res = await fetch(url);
-                    if (res.ok) {
-                        const pkg = await res.json();
-                        const students = Array.isArray(pkg) ? pkg : (pkg.students || []);
-                        for (const s of students) {
-                            const reg = (typeof getRegNo === 'function' ? getRegNo(s) : (s['Register Number'] || s.RegisterNo || '')).trim();
-                            if (reg) {
-                                currentStudents.push({
-                                    'Date': s.Date || datePart,
-                                    'Time': s.Time || timePart,
-                                    'Course': s.Course || '',
-                                    'Register Number': reg,
-                                    'Name': s.Name || '',
-                                    'Stream': s.Stream || 'Regular',
-                                    'Exam Name': s['Exam Name'] || 'University Examination',
-                                    'Source File': 'Explicitly Restored from Cloud Vault'
-                                });
-                                restoredStudentsCount++;
-                            }
-                        }
-                        if (pkg.roomAllotment) {
-                            const fullAllotments = (typeof window.getFullRoomAllotments === 'function') 
-                                ? await window.getFullRoomAllotments() 
-                                : JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
-                            Object.assign(fullAllotments, pkg.roomAllotment);
-                            if (typeof window.setRoomAllotmentIDB === 'function') {
-                                for (const [sk, rms] of Object.entries(pkg.roomAllotment)) {
-                                    await window.setRoomAllotmentIDB(sk, rms);
-                                }
-                            }
-                            localStorage.setItem('examRoomAllotment', JSON.stringify(fullAllotments));
-                        }
-                    }
-                } catch(err) {
-                    console.error("Cloud restore failed for", sessionKey, err);
-                }
-            } else {
-                (orphan.rooms || []).forEach(r => {
-                    (r.students || []).forEach(s => {
+                    const url = await (window.cloudOpWithNetworkGuard
+                        ? window.cloudOpWithNetworkGuard(getDownloadURL(fileRef), `locating archive (${sessionKey})`, 15000)
+                        : getDownloadURL(fileRef));
+                    const controller = new AbortController();
+                    const pkg = await (window.cloudOpWithNetworkGuard
+                        ? window.cloudOpWithNetworkGuard(async () => {
+                            const r = await fetch(url, { signal: controller.signal });
+                            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                            return await r.json();
+                        }, `downloading archive (${sessionKey})`, 45000, controller)
+                        : fetch(url).then(r => r.json()));
+
+                    const students = Array.isArray(pkg) ? pkg : (pkg.students || []);
+                    for (const s of students) {
                         const reg = (typeof getRegNo === 'function' ? getRegNo(s) : (s['Register Number'] || s.RegisterNo || '')).trim();
-                        const course = (s.Course || '').trim();
                         if (reg) {
                             currentStudents.push({
-                                'Date': datePart,
-                                'Time': timePart,
-                                'Course': course,
+                                'Date': s.Date || datePart,
+                                'Time': s.Time || timePart,
+                                'Course': s.Course || '',
                                 'Register Number': reg,
                                 'Name': s.Name || '',
-                                'Stream': s.Stream || r.stream || 'Regular',
-                                'Exam Name': s['Exam Name'] || s.examName || 'University Examination',
-                                'Source File': 'Explicitly Restored from Vault'
+                                'Stream': s.Stream || 'Regular',
+                                'Exam Name': s['Exam Name'] || 'University Examination',
+                                'Source File': 'Explicitly Restored from Cloud Vault'
                             });
                             restoredStudentsCount++;
                         }
+                    }
+                    if (pkg.roomAllotment) {
+                        const fullAllotments = (typeof window.getFullRoomAllotments === 'function') 
+                            ? await window.getFullRoomAllotments() 
+                            : JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
+                        Object.assign(fullAllotments, pkg.roomAllotment);
+                        if (typeof window.setRoomAllotmentIDB === 'function') {
+                            for (const [sk, rms] of Object.entries(pkg.roomAllotment)) {
+                                await window.setRoomAllotmentIDB(sk, rms);
+                            }
+                        }
+                        localStorage.setItem('examRoomAllotment', JSON.stringify(fullAllotments));
+                    }
+                } else {
+                    (orphan.rooms || []).forEach(r => {
+                        (r.students || []).forEach(s => {
+                            const reg = (typeof getRegNo === 'function' ? getRegNo(s) : (s['Register Number'] || s.RegisterNo || '')).trim();
+                            const course = (s.Course || '').trim();
+                            if (reg) {
+                                currentStudents.push({
+                                    'Date': datePart,
+                                    'Time': timePart,
+                                    'Course': course,
+                                    'Register Number': reg,
+                                    'Name': s.Name || '',
+                                    'Stream': s.Stream || r.stream || 'Regular',
+                                    'Exam Name': s['Exam Name'] || s.examName || 'University Examination',
+                                    'Source File': 'Explicitly Restored from Vault'
+                                });
+                                restoredStudentsCount++;
+                            }
+                        });
                     });
-                });
+                }
+
+                if (!knownSet.has(sessionKey)) {
+                    knownSet.add(sessionKey);
+                    knownRegistry.push(sessionKey);
+                }
             }
 
-            if (!knownSet.has(sessionKey)) {
-                knownSet.add(sessionKey);
-                knownRegistry.push(sessionKey);
+            await saveExamDataIDB(currentStudents, true);
+            localStorage.setItem('examAllKnownSessions', JSON.stringify(knownRegistry));
+            allStudentData = currentStudents;
+
+            if (typeof populateAllExamDropdowns === 'function') populateAllExamDropdowns();
+            if (typeof updateDashboard === 'function') updateDashboard();
+
+            for (let idx = 0; idx < selectedKeys.length; idx++) {
+                const sk = selectedKeys[idx];
+                if (typeof window.syncSessionToCloud === 'function') {
+                    reportStep?.(`Syncing restored session ${idx + 1}/${selectedKeys.length}: ${sk}...`, 60 + Math.round(((idx + 1) / Math.max(1, selectedKeys.length)) * 25));
+                    await window.syncSessionToCloud(sk, false, { silent: true, throwOnError: true, reportStep });
+                }
+            }
+            if (typeof window.syncDataToCloud === 'function') {
+                reportStep?.('Updating master student database on Cloud...', 92);
+                await window.syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
+            }
+        };
+
+        if (window.isFirebaseCloudUser && window.isFirebaseCloudUser() && typeof window.runTrackedCloudSync === 'function') {
+            const syncRes = await window.runTrackedCloudSync({
+                title: hasCloudArchiveDownload ? 'Restoring & Syncing Cloud Archive...' : 'Syncing Restored Sessions to Cloud...',
+                detail: `Processing ${selectedKeys.length} archived session(s) with Firebase Cloud.`,
+                direction: hasCloudArchiveDownload ? 'download' : 'upload',
+                pendingSections: ['baseData'],
+                pendingSessions: selectedKeys.map(sk => ({ sessionKey: sk, skipStaffSync: false }))
+            }, executeRestoreSteps);
+            restoreSyncOk = Boolean(syncRes && syncRes.ok);
+        } else {
+            try {
+                await executeRestoreSteps(null);
+            } catch (err) {
+                console.error("Cloud restore failed:", err);
             }
         }
 
-        await saveExamDataIDB(currentStudents, true);
-        localStorage.setItem('examAllKnownSessions', JSON.stringify(knownRegistry));
-        allStudentData = currentStudents;
-
-        if (typeof populateAllExamDropdowns === 'function') populateAllExamDropdowns();
-        if (typeof updateDashboard === 'function') updateDashboard();
-
-        for (const sk of selectedKeys) {
-            if (typeof window.syncSessionToCloud === 'function') {
-                await window.syncSessionToCloud(sk).catch(() => {});
-            }
-        }
-        if (typeof window.syncDataToCloud === 'function') {
-            await window.syncDataToCloud('baseData').catch(() => {});
-        }
         if (typeof window.triggerDriveAutoSync === 'function') {
             try { window.triggerDriveAutoSync(); } catch(_) {}
         }
 
-        await UiModal.alert("Restoration Complete", `✅ Successfully restored ${selectedKeys.length} session(s) (${restoredStudentsCount} candidates) into active records.`);
+        if (restoreSyncOk) {
+            await UiModal.alert("Restoration Complete", `✅ Successfully restored ${selectedKeys.length} session(s) (${restoredStudentsCount} candidates) into active records.`);
+        }
         await window.renderActiveSessionsTable();
         await window.renderOrphanSessionsTable();
         await window.checkOrphanedSessionsBadge();
