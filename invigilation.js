@@ -1,6 +1,6 @@
 import { getAuth, signInWithPopup, signInWithRedirect, getRedirectResult, GoogleAuthProvider, signOut, onAuthStateChanged  }
     from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
-import { getFirestore, doc, getDoc, setDoc, updateDoc, arrayUnion, arrayRemove, deleteField, collection, query, where, getDocs, orderBy, onSnapshot, serverTimestamp, limit, startAfter, endBefore, limitToLast, writeBatch }
+import { getFirestore, doc, getDoc, setDoc, updateDoc, arrayUnion, arrayRemove, deleteField, collection, query, where, getDocs, orderBy, documentId, onSnapshot, serverTimestamp, limit, startAfter, endBefore, limitToLast, writeBatch }
     from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
 // --- NEW IMPORTS FOR RECAPTCHA (Add this) ---
 import { initializeAppCheck, ReCaptchaV3Provider } 
@@ -109,6 +109,9 @@ let slotsUnsubscribe = null;
 let staffUnsubscribe = null;
 let allocUnsubscribe = null; // For invigilation mapping
 let sessionsUnsubscribe = null; // <--- ADD THIS LINE
+let visibilityPauseTimer = null;
+let listenersPausedByVisibility = false;
+const VISIBILITY_PAUSE_GRACE_MS = 2 * 60 * 1000; // 2-minute grace cooldown before pausing listeners
 let advanceUnavailability = {}; // Stores { "DD.MM.YYYY": { FN: [], AN: [] } }
 let globalDutyTarget = 2; // Default
 let guestGlobalTarget = 2; // Default (Guest Lecturer Base)
@@ -580,6 +583,12 @@ document.getElementById('login-btn').addEventListener('click', () => {
 
 document.getElementById('logout-btn').addEventListener('click', () => {
     sessionStorage.removeItem('invig_idle_lock'); // Clear lock on manual logout
+    try {
+        if (typeof currentCollegeId !== 'undefined' && currentCollegeId) {
+            localStorage.removeItem(`invigStaffCache_${currentCollegeId}`);
+            localStorage.removeItem(`invigPastSlotsCache_${currentCollegeId}`);
+        }
+    } catch (_) {}
     signOut(auth).then(() => window.location.reload());
 });
 
@@ -600,6 +609,10 @@ function resetInactivityTimer() {
 
 function stopAllInvigilationListeners() {
     console.log("🛑 Stopping all active Firestore listeners...");
+    if (visibilityPauseTimer) {
+        clearTimeout(visibilityPauseTimer);
+        visibilityPauseTimer = null;
+    }
     if (cloudUnsubscribe) cloudUnsubscribe();
     if (slotsUnsubscribe) slotsUnsubscribe();
     if (staffUnsubscribe) staffUnsubscribe();
@@ -614,6 +627,7 @@ function stopAllInvigilationListeners() {
 }
 
 function pauseInvigilationSession() {
+    listenersPausedByVisibility = false;
     stopAllInvigilationListeners();
 
     // Create Pause Overlay
@@ -713,6 +727,7 @@ async function verifyAndLaunch(collegeId, user, isSilentCacheCheck = false) {
 
         if (snap.exists()) {
             const data = snap.data();
+            window._preloadedCollegeDoc = { id: collegeId, data, fetchedAt: Date.now() };
             
             // Check Role (👑 Super Admin automatically gains Admin privileges without faculty listing)
             const isSuper = (user && user.email === SUPER_ADMIN_EMAIL);
@@ -766,36 +781,185 @@ function initializeSession(id, adminStatus, roleName) {
     setupLiveSync(currentCollegeId, isAdmin ? 'admin' : 'staff');
 }
 
+function getSlotShardIdLocal(key) {
+    try {
+        const [dRaw] = String(key || '').split(' | ');
+        const parts = (dRaw || '').trim().replace(/[-/]/g, '.').split('.');
+        if (parts.length < 3) return "unknown";
+        if (parts[0].length === 4) {
+            return `${parts[0]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}`;
+        }
+        return `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+    } catch (_) {
+        return "unknown";
+    }
+}
+
+function getIsoDaysAgoLocal(days = 7) {
+    const dt = new Date();
+    dt.setHours(0, 0, 0, 0);
+    dt.setDate(dt.getDate() - days);
+    return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+}
+
+function getCurrentAYStartIsoLocal() {
+    const ay = getCurrentAcademicYear();
+    const s = ay.start;
+    return `${s.getFullYear()}-${String(s.getMonth() + 1).padStart(2, '0')}-${String(s.getDate()).padStart(2, '0')}`;
+}
+
+function parseShardMapFromDocs(querySnap) {
+    const out = {};
+    let shardCount = 0;
+    querySnap.forEach(shardDoc => {
+        shardCount++;
+        try {
+            const shardMap = JSON.parse(shardDoc.data().data || '{}');
+            Object.keys(shardMap).forEach(key => {
+                const slot = shardMap[key];
+                if (slot && slot.unavailable && Array.isArray(slot.unavailable)) {
+                    const seen = new Set();
+                    slot.unavailable = slot.unavailable.filter(u => {
+                        const email = (typeof u === 'string') ? u : u.email;
+                        if (!email || seen.has(email)) return false;
+                        seen.add(email);
+                        return true;
+                    });
+                }
+            });
+            Object.assign(out, shardMap);
+        } catch (e) { console.error("Error parsing shard:", shardDoc.id, e); }
+    });
+    return { slots: out, shardCount };
+}
+
+window._invigLoadedFromIso = null;
+window._invigLoadedAllHistoricalSlots = false;
+window._invigHotCutoffIso = null;
+
+window.ensureHistoricalSlotsRange = async function(fromIso, toIsoExclusive = null) {
+    if (!currentCollegeId || !navigator.onLine) return 0;
+    if (window._invigLoadedAllHistoricalSlots) return 0;
+    try {
+        const shardsRef = collection(db, "colleges", currentCollegeId, "slots_daily");
+        const constraints = [];
+        if (typeof documentId === 'function') {
+            if (fromIso) constraints.push(where(documentId(), '>=', fromIso));
+            if (toIsoExclusive) constraints.push(where(documentId(), '<', toIsoExclusive));
+        }
+        const q = constraints.length > 0 ? query(shardsRef, ...constraints) : shardsRef;
+        const snap = await getDocs(q);
+        const { slots } = parseShardMapFromDocs(snap);
+        let added = 0;
+        Object.keys(slots).forEach(k => {
+            if (invigHasPendingType('slots') && invigCloudSyncState.slotKeys.has(k)) return;
+            invigilationSlots[k] = slots[k];
+            added++;
+        });
+        if (!window._invigLoadedFromIso || (fromIso && fromIso < window._invigLoadedFromIso)) {
+            window._invigLoadedFromIso = fromIso || '0000-01-01';
+        }
+        try { localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots)); } catch (_) {}
+        return added;
+    } catch (e) {
+        console.warn('ensureHistoricalSlotsRange warning:', e);
+        return 0;
+    }
+};
+
+window.ensureHistoricalSlotsBefore = async function(targetDateObj) {
+    if (!targetDateObj || window._invigLoadedAllHistoricalSlots || !currentCollegeId || !navigator.onLine) return;
+    const y = targetDateObj.getFullYear();
+    const m = String(targetDateObj.getMonth() + 1).padStart(2, '0');
+    const targetMonthStartIso = `${y}-${m}-01`;
+    const curStart = window._invigLoadedFromIso || getCurrentAYStartIsoLocal();
+    if (targetMonthStartIso >= curStart) return;
+    updateSyncStatus("Loading Past Slots...", "neutral");
+    const added = await window.ensureHistoricalSlotsRange(targetMonthStartIso, curStart);
+    updateSyncStatus("Synced", "success");
+    if (added > 0) {
+        if (typeof isAdmin !== 'undefined' && isAdmin && typeof renderSlotsGridAdmin === 'function') {
+            renderSlotsGridAdmin();
+        } else if (typeof currentUser !== 'undefined' && currentUser && typeof renderStaffCalendar === 'function') {
+            renderStaffCalendar(currentUser.email);
+        }
+    }
+};
+
+window.ensureAllHistoricalSlotsLoaded = async function() {
+    if (window._invigLoadedAllHistoricalSlots || !currentCollegeId || !navigator.onLine) return true;
+    try {
+        const shardsRef = collection(db, "colleges", currentCollegeId, "slots_daily");
+        const q = (typeof documentId === 'function' && window._invigLoadedFromIso && window._invigLoadedFromIso > '0000-01-01')
+            ? query(shardsRef, where(documentId(), '<', window._invigLoadedFromIso))
+            : shardsRef;
+        const snap = await getDocs(q);
+        const { slots } = parseShardMapFromDocs(snap);
+        Object.keys(slots).forEach(k => {
+            if (invigHasPendingType('slots') && invigCloudSyncState.slotKeys.has(k)) return;
+            invigilationSlots[k] = slots[k];
+        });
+        window._invigLoadedAllHistoricalSlots = true;
+        window._invigLoadedFromIso = '0000-01-01';
+        try { localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots)); } catch (_) {}
+        return true;
+    } catch (e) {
+        console.warn('ensureAllHistoricalSlotsLoaded error:', e);
+        return false;
+    }
+};
+
 function setupLiveSync(collegeId, mode) {
-    console.log(`📡 Setting up Live Sync in ${mode} mode for ${collegeId}`);
+    console.log(`📡 Setting up Economic Live Sync in ${mode} mode for ${collegeId}`);
     
     // Clear any existing listeners to prevent leaks
     if (cloudUnsubscribe) cloudUnsubscribe();
     if (slotsUnsubscribe) slotsUnsubscribe();
     if (staffUnsubscribe) staffUnsubscribe(); 
+    if (sessionsUnsubscribe) sessionsUnsubscribe();
 
-    // --- 1. LISTEN TO COLLEGE CONFIG (Always Live) ---
+    // --- 1. COLLEGE CONFIG (Live for Admin; 1-time cached/fetch for Staff phones) ---
     const docRef = doc(db, "colleges", collegeId);
-    
-    cloudUnsubscribe = onSnapshot(docRef, (docSnap) => {
-        if (docSnap.exists()) {
-            updateSyncStatus("Synced", "success");
-            const data = docSnap.data();
-            
-            // 1. Update Global Variables
-            collegeName = data.examCollegeName || "College";
-            // Store settings safely
-            if (data.invigSettings) collegeSettings = JSON.parse(data.invigSettings || '{}');
+    const applyConfigPayload = (data) => {
+        if (!data) return;
+        updateSyncStatus("Synced", "success");
+        collegeName = data.examCollegeName || "College";
+        if (data.invigSettings) collegeSettings = JSON.parse(data.invigSettings || '{}');
+        applyCollegeConfig(data, mode, true);
+    };
 
-            // 2. TRIGGER DASHBOARD (This was missing!)
-            // We call applyCollegeConfig which handles opening the correct view (Admin vs Staff)
-            applyCollegeConfig(data, mode, true);
+    if (mode === 'admin') {
+        cloudUnsubscribe = onSnapshot(docRef, (docSnap) => {
+            if (docSnap.exists()) applyConfigPayload(docSnap.data());
+        });
+    } else {
+        const preloaded = window._preloadedCollegeDoc;
+        if (preloaded && preloaded.id === collegeId && (Date.now() - preloaded.fetchedAt < 60000)) {
+            window._preloadedCollegeDoc = null;
+            applyConfigPayload(preloaded.data);
+        } else {
+            getDoc(docRef).then((docSnap) => {
+                if (docSnap.exists()) {
+                    applyConfigPayload(docSnap.data());
+                    if (currentUser && staffData.length > 0) {
+                        const me = staffData.find(s => s.email.toLowerCase() === currentUser.email.toLowerCase());
+                        if (me) initStaffDashboard(me);
+                    }
+                }
+            }).catch(e => console.warn('Staff config fetch warning:', e));
         }
-    });
+    }
 
-    // --- 2. LISTEN TO SLOTS (Always Live, High Priority) ---
+    // --- 2. SLOTS (Hot 7-Day+Future Live Window + Cached Current AY Past Shards; Prior AYs On-Demand) ---
     const slotsRef = doc(db, "colleges", collegeId, "system_data", "slots");
     const shardsRef = collection(db, "colleges", collegeId, "slots_daily");
+    const ayObj = getCurrentAcademicYear();
+    const ayStartIso = getCurrentAYStartIsoLocal();
+    const hotCutoffIso = getIsoDaysAgoLocal(7);
+    window._invigHotCutoffIso = hotCutoffIso;
+    if (!window._invigLoadedFromIso || ayStartIso < window._invigLoadedFromIso) {
+        window._invigLoadedFromIso = ayStartIso;
+    }
 
     // Helper to refresh UI
     function refreshSlotsUI() {
@@ -806,10 +970,20 @@ function setupLiveSync(collegeId, mode) {
             renderAdminTodayStats();
             populateAttendanceSessions();
         } else if (staffView && !staffView.classList.contains('hidden')) {
+            let meObj = null;
             let emailToRender = currentUser ? currentUser.email : null;
             if (staffData.length > 0 && currentUser) {
-                 const me = staffData.find(s => s.email.toLowerCase() === currentUser.email.toLowerCase());
-                 if (me) emailToRender = me.email;
+                 meObj = staffData.find(s => s.email.toLowerCase() === currentUser.email.toLowerCase()) || null;
+                 if (meObj) emailToRender = meObj.email;
+            }
+            if (meObj) {
+                const target = calculateStaffTarget(meObj);
+                const done = getDutiesDoneCount(meObj.email);
+                const pendingEl = document.getElementById('staff-view-pending');
+                const completedEl = document.getElementById('staff-view-completed');
+                if (pendingEl) pendingEl.textContent = Math.max(0, target - done);
+                if (completedEl) completedEl.textContent = done;
+                if (typeof renderStaffRankList === "function") renderStaffRankList(meObj.email);
             }
             if (emailToRender) {
                 renderStaffCalendar(emailToRender);
@@ -819,43 +993,48 @@ function setupLiveSync(collegeId, mode) {
         }
     }
 
-      // A. Listen to Shards (Aggregated)
-      slotsUnsubscribe = onSnapshot(shardsRef, (querySnap) => {
-          let newSlots = {};
-          let shardCount = 0;
-          querySnap.forEach(shardDoc => {
-              shardCount++;
-              try {
-                  const shardMap = JSON.parse(shardDoc.data().data || '{}');
-                  
-                  // 🛡️ DATA CLEANUP: Prune duplicates during aggregation to prevent hangs
-                  Object.keys(shardMap).forEach(key => {
-                      const slot = shardMap[key];
-                      if (slot.unavailable && Array.isArray(slot.unavailable)) {
-                          const seen = new Set();
-                          slot.unavailable = slot.unavailable.filter(u => {
-                              const email = (typeof u === 'string') ? u : u.email;
-                              if (!email || seen.has(email)) return false;
-                              seen.add(email);
-                              return true;
-                          });
-                      }
-                  });
+    // 2A. Load Completed Current-AY Shards [ayStartIso .. hotCutoffIso) once (TTL cached in localStorage)
+    const pastCacheKey = `invigPastSlotsCache_${collegeId}`;
+    const pastTtlMs = (mode === 'admin') ? (15 * 60 * 1000) : (12 * 3600 * 1000);
+    let needPastFetch = true;
+    try {
+        const localSlotsRaw = localStorage.getItem('examInvigilationSlots');
+        if (localSlotsRaw) {
+            const parsedLocal = JSON.parse(localSlotsRaw);
+            if (parsedLocal && typeof parsedLocal === 'object' && Object.keys(invigilationSlots).length === 0) {
+                invigilationSlots = parsedLocal;
+            }
+        }
+        const metaCache = JSON.parse(localStorage.getItem(pastCacheKey) || 'null');
+        if (metaCache && metaCache.ayLabel === ayObj.label && localSlotsRaw && (Date.now() - metaCache.fetchedAt < pastTtlMs)) {
+            needPastFetch = false;
+            console.log(`⚡ [Economic Sync]: Loaded Current AY completed slots from cache (${ayObj.label}).`);
+        }
+    } catch (_) {}
 
-                  Object.assign(newSlots, shardMap);
-              } catch (e) { console.error("Error parsing shard:", shardDoc.id, e); }
-          });
+    if (needPastFetch && hotCutoffIso > ayStartIso) {
+        const pastQuery = (typeof documentId === 'function')
+            ? query(shardsRef, where(documentId(), '>=', ayStartIso), where(documentId(), '<', hotCutoffIso))
+            : shardsRef;
+        getDocs(pastQuery).then((pastSnap) => {
+            if (invigHasPendingType('slots')) return;
+            const { slots: pastSlots } = parseShardMapFromDocs(pastSnap);
+            Object.keys(pastSlots).forEach(k => { invigilationSlots[k] = pastSlots[k]; });
+            try {
+                localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots));
+                localStorage.setItem(pastCacheKey, JSON.stringify({ ayLabel: ayObj.label, fetchedAt: Date.now(), cachedBeforeIso: hotCutoffIso }));
+            } catch (_) {}
+            refreshSlotsUI();
+        }).catch(e => console.warn('Completed AY slots fetch warning:', e));
+    }
 
-          const newKeyCount = Object.keys(newSlots).length;
-          const currentKeyCount = Object.keys(invigilationSlots).length;
+      // 2B. Listen Live ONLY to Hot Active Window Shards [hotCutoffIso .. future]
+      const hotShardsQuery = (typeof documentId === 'function')
+          ? query(shardsRef, where(documentId(), '>=', hotCutoffIso))
+          : shardsRef;
 
-          // 🛡️ [LISTENER SHIELD]: Protect against partial data streams
-          // If we already have data, and the incoming update is suspiciously small (e.g. < 30% of current),
-          // we block the update to prevent a local wipe that might sync back to the cloud.
-          if (currentKeyCount > 10 && newKeyCount < (currentKeyCount * 0.3)) {
-              console.warn(`🛡️ Listener Shield: Blocked incoming partial slot update. (Local: ${currentKeyCount}, Incoming: ${newKeyCount})`);
-              return;
-          }
+      slotsUnsubscribe = onSnapshot(hotShardsQuery, (querySnap) => {
+          const { slots: hotSlots, shardCount } = parseShardMapFromDocs(querySnap);
 
           // 🛡️ [PENDING UPLOAD GUARD]: Do not clobber local slots still waiting for failed Cloud sync retry
           if (invigHasPendingType('slots')) {
@@ -863,13 +1042,30 @@ function setupLiveSync(collegeId, mode) {
               return;
           }
 
-          if (newKeyCount > 0) {
-              invigilationSlots = newSlots;
-              localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots));
-              refreshSlotsUI();
-          } else if (shardCount === 0 && currentKeyCount > 0) {
-              console.warn("🛡️ Listener Shield: Received 0 shards. Preserving local state to prevent accidental wipe.");
+          const newHotKeys = Object.keys(hotSlots);
+          const prevHotKeyCount = Object.keys(invigilationSlots).filter(k => getSlotShardIdLocal(k) >= hotCutoffIso).length;
+
+          // 🛡️ [LISTENER SHIELD]: Protect hot window against sudden partial stream truncation
+          if (prevHotKeyCount > 10 && newHotKeys.length < (prevHotKeyCount * 0.3)) {
+              console.warn(`🛡️ Listener Shield: Blocked incoming partial hot slot update. (Local Hot: ${prevHotKeyCount}, Incoming Hot: ${newHotKeys.length})`);
+              return;
           }
+
+          if (shardCount === 0 && prevHotKeyCount > 0) {
+              console.warn("🛡️ Listener Shield: Received 0 hot shards. Preserving local state to prevent accidental wipe.");
+              return;
+          }
+
+          const merged = {};
+          Object.keys(invigilationSlots).forEach(k => {
+              const sid = getSlotShardIdLocal(k);
+              if (sid < hotCutoffIso) merged[k] = invigilationSlots[k];
+          });
+          Object.assign(merged, hotSlots);
+
+          invigilationSlots = merged;
+          try { localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots)); } catch (_) {}
+          refreshSlotsUI();
       });
 
     // B. Listen to Metadata (Unavailability & Migration)
@@ -963,97 +1159,135 @@ function setupLiveSync(collegeId, mode) {
             }
         });
     } else {
-        // STAFF: Fetch ONCE to save reads
-        console.log("👥 Staff List: Using Fetch Once (Staff Mode)");
-        getDoc(staffRef).then((docSnap) => {
-            if (docSnap.exists()) {
-                if (invigHasPendingType('staff')) return;
-                const data = docSnap.data();
-                staffData = JSON.parse(data.examStaffData || '[]');
-                refreshStaffMap();
-                localStorage.setItem('examStaffData', data.examStaffData || '[]');
-
-                // If user is just logging in, initialize their dashboard now
-                if (currentUser) {
-                    const me = staffData.find(s => s.email.toLowerCase() === currentUser.email.toLowerCase());
-                   if (me) {
-                    // Initialize regardless of current visibility — safe to call multiple times
-                    initStaffDashboard(me);
-                    }
-
-                }
-            }
-        });
-    }
-       // --- 4. SESSION DATA LISTENER (Live Updates) ---
-    const sessionsRef = collection(db, "colleges", collegeId, "sessions");
-    if (sessionsUnsubscribe) sessionsUnsubscribe();
-
-    const { query, where } = window.firebase;
-    const cutoffDate = new Date();
-    cutoffDate.setDate(cutoffDate.getDate() - 30);
-    const q = query(sessionsRef, where("meta.examTimestamp", ">=", cutoffDate.getTime()));
-
-    sessionsUnsubscribe = onSnapshot(q, (snap) => {
-
-
-
-        if (!snap.empty) {
-            console.log("📡 Staff Portal: Session Data Updated Live.");
-
-            // 🔄 SYNC INCOMING DATA (Never overwrite app.js's 10-session localStorage allotmentVault window!)
-            window._invigSessionRooms = window._invigSessionRooms || {};
-            let pendingSessionSet = new Set();
+        // STAFF: Cached 6h locally or Fetch ONCE (saves full directory downloads across faculty phones)
+        const staffCacheKey = `invigStaffCache_${collegeId}`;
+        const STAFF_TTL_MS = 6 * 3600 * 1000;
+        let usedStaffCache = false;
+        if (!invigHasPendingType('staff')) {
             try {
-                const pendRaw = JSON.parse(localStorage.getItem('examPendingCloudSyncs') || '{}');
-                (pendRaw.sessions || []).forEach(p => { if (p?.sessionKey) pendingSessionSet.add(p.sessionKey); });
-            } catch (_) {}
-
-            snap.docs.forEach(doc => {
-                const data = doc.data();
-                const sKey = `${data.date} | ${data.time}`;
-
-                // Update Local Invigilator Mapping unless ExamFlow tab has an unsaved pending sync for this session
-                if (!pendingSessionSet.has(sKey)) {
-                    const allInvig = JSON.parse(localStorage.getItem('examInvigilatorMapping') || '{}');
-                    allInvig[sKey] = data.invigilatorMapping || {};
-                    localStorage.setItem('examInvigilatorMapping', JSON.stringify(allInvig));
+                const cached = JSON.parse(localStorage.getItem(staffCacheKey) || 'null');
+                if (cached && cached.examStaffData && (Date.now() - cached.fetchedAt < STAFF_TTL_MS)) {
+                    staffData = JSON.parse(cached.examStaffData || '[]');
+                    refreshStaffMap();
+                    localStorage.setItem('examStaffData', cached.examStaffData);
+                    if (Array.isArray(cached.deletedStaffEmails)) {
+                        localStorage.setItem('examDeletedStaff', JSON.stringify(cached.deletedStaffEmails));
+                    }
+                    usedStaffCache = true;
+                    console.log(`⚡ [Economic Sync]: Loaded staff directory from local cache (${staffData.length} staff).`);
+                    if (currentUser && collegeData) {
+                        const me = staffData.find(s => s.email.toLowerCase() === currentUser.email.toLowerCase());
+                        if (me) initStaffDashboard(me);
+                    }
                 }
-
-                // Retain room counts strictly in invigilation memory without bypassing ExamFlow's 10-session cap
-                window._invigSessionRooms[sKey] = data.roomAllotment || [];
-            });
-
-            if (isAdmin) {
-                renderAdminTodayStats();
-                populateAttendanceSessions();
-                renderSlotsGridAdmin();
-            } else if (currentUser) {
-                const me = staffData.find(s => s.email.toLowerCase() === currentUser.email.toLowerCase());
-                if (me) initStaffDashboard(me);
-            }
+            } catch (_) {}
         }
-    });
+
+        if (!usedStaffCache) {
+            console.log("👥 Staff List: Using Fetch Once (Staff Mode)");
+            getDoc(staffRef).then((docSnap) => {
+                if (docSnap.exists()) {
+                    if (invigHasPendingType('staff')) return;
+                    const data = docSnap.data();
+                    if (Array.isArray(data.deletedStaffEmails)) {
+                        try {
+                            const mergedDeleted = new Set([...getDeletedStaffSet(), ...data.deletedStaffEmails.map(e => String(e || '').trim().toLowerCase()).filter(Boolean)]);
+                            localStorage.setItem('examDeletedStaff', JSON.stringify(Array.from(mergedDeleted)));
+                        } catch (_) {}
+                    }
+                    staffData = JSON.parse(data.examStaffData || '[]');
+                    refreshStaffMap();
+                    localStorage.setItem('examStaffData', data.examStaffData || '[]');
+                    try {
+                        localStorage.setItem(staffCacheKey, JSON.stringify({
+                            examStaffData: data.examStaffData || '[]',
+                            deletedStaffEmails: Array.isArray(data.deletedStaffEmails) ? data.deletedStaffEmails : [],
+                            fetchedAt: Date.now()
+                        }));
+                    } catch (_) {}
+
+                    if (currentUser) {
+                        const me = staffData.find(s => s.email.toLowerCase() === currentUser.email.toLowerCase());
+                        if (me) initStaffDashboard(me);
+                    }
+                }
+            });
+        }
+    }
+       // --- 4. SESSION INVIGILATOR MAPPINGS (Admin Only, 7d+Future One-Time Fetch; Zero Downloads on Staff Phones) ---
+    if (sessionsUnsubscribe) { sessionsUnsubscribe(); sessionsUnsubscribe = null; }
+    if (mode === 'admin') {
+        const sessionsRef = collection(db, "colleges", collegeId, "sessions");
+        const cutoffDate = new Date();
+        cutoffDate.setDate(cutoffDate.getDate() - 7);
+        const q = query(sessionsRef, where("meta.examTimestamp", ">=", cutoffDate.getTime()));
+
+        getDocs(q).then((snap) => {
+            if (!snap.empty) {
+                console.log(`📡 Admin Portal: Loaded invigilator mappings for ${snap.size} active session(s).`);
+                let pendingSessionSet = new Set();
+                try {
+                    const pendRaw = JSON.parse(localStorage.getItem('examPendingCloudSyncs') || '{}');
+                    (pendRaw.sessions || []).forEach(p => { if (p?.sessionKey) pendingSessionSet.add(p.sessionKey); });
+                } catch (_) {}
+
+                const allInvig = JSON.parse(localStorage.getItem('examInvigilatorMapping') || '{}');
+                let invigUpdated = false;
+                snap.docs.forEach(docSnap => {
+                    const data = docSnap.data();
+                    const sKey = `${data.date} | ${data.time}`;
+                    if (!pendingSessionSet.has(sKey) && data.invigilatorMapping) {
+                        allInvig[sKey] = data.invigilatorMapping;
+                        invigUpdated = true;
+                    }
+                });
+                if (invigUpdated) {
+                    try { localStorage.setItem('examInvigilatorMapping', JSON.stringify(allInvig)); } catch (_) {}
+                }
+                if (isAdmin) {
+                    renderAdminTodayStats();
+                    populateAttendanceSessions();
+                    renderSlotsGridAdmin();
+                }
+            }
+        }).catch(e => console.warn('Admin active sessions fetch warning:', e));
+    }
 
 }
 
-// 🧠 SMART PAUSE: Page Visibility API
-// Executes all active listeners if the browser tab is hidden to save massive costs!
+// 🧠 SMART PAUSE: Page Visibility API with 2-minute grace cooldown
+// Only pauses listeners after tab stays hidden >2 minutes so brief tab switches don't trigger full re-syncs.
 document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
-        console.log("🙈 Tab hidden. Pausing live Invigilation sync...");
-        if (typeof cloudUnsubscribe !== 'undefined' && cloudUnsubscribe) { cloudUnsubscribe(); cloudUnsubscribe = null; }
-        if (typeof slotsUnsubscribe !== 'undefined' && slotsUnsubscribe) { slotsUnsubscribe(); slotsUnsubscribe = null; }
-        if (typeof staffUnsubscribe !== 'undefined' && staffUnsubscribe) { staffUnsubscribe(); staffUnsubscribe = null; }
-        if (typeof sessionsUnsubscribe !== 'undefined' && sessionsUnsubscribe) { sessionsUnsubscribe(); sessionsUnsubscribe = null; }
-        if (typeof presenceUnsubscribe !== 'undefined' && presenceUnsubscribe) { presenceUnsubscribe(); presenceUnsubscribe = null; }
+        if (visibilityPauseTimer || listenersPausedByVisibility) return;
+        if (!currentCollegeId || !currentUser || document.getElementById('session-paused-overlay')) return;
+        visibilityPauseTimer = setTimeout(() => {
+            visibilityPauseTimer = null;
+            if (document.visibilityState === "hidden" && currentCollegeId && currentUser && !document.getElementById('session-paused-overlay')) {
+                console.log("🙈 Tab hidden >2m. Pausing live Invigilation sync...");
+                listenersPausedByVisibility = true;
+                stopAllInvigilationListeners();
+            }
+        }, VISIBILITY_PAUSE_GRACE_MS);
     } else {
-        console.log("👀 Tab active. Resuming live Invigilation sync...");
+        if (visibilityPauseTimer) {
+            clearTimeout(visibilityPauseTimer);
+            visibilityPauseTimer = null;
+        }
         if (typeof currentCollegeId !== 'undefined' && currentCollegeId && typeof currentUser !== 'undefined' && currentUser) {
             if (navigator.onLine && invigHasAnyPendingSync() && !invigCloudSyncState.isRetrying) {
                 window.retryPendingInvigSyncs({ manual: false });
             }
-            setupLiveSync(currentCollegeId, typeof isAdmin !== 'undefined' && isAdmin ? 'admin' : 'staff');
+        }
+        if (listenersPausedByVisibility) {
+            listenersPausedByVisibility = false;
+            if (!document.getElementById('session-paused-overlay') && typeof currentCollegeId !== 'undefined' && currentCollegeId && typeof currentUser !== 'undefined' && currentUser) {
+                console.log("👀 Tab active after pause. Resuming live Invigilation sync...");
+                setupLiveSync(currentCollegeId, typeof isAdmin !== 'undefined' && isAdmin ? 'admin' : 'staff');
+                if (typeof window.resumeLivePresenceListener === 'function') {
+                    window.resumeLivePresenceListener();
+                }
+            }
         }
     }
 });
@@ -1470,6 +1704,7 @@ function initStaffDashboard(me) {
     document.getElementById('cal-prev').onclick = () => {
         currentCalDate.setDate(1);
         currentCalDate.setMonth(currentCalDate.getMonth() - 1);
+        if (typeof window.ensureHistoricalSlotsBefore === 'function') window.ensureHistoricalSlotsBefore(currentCalDate);
         renderStaffCalendar(me.email);
         if (typeof renderExchangeMarket === "function") renderExchangeMarket(me.email);
     };
@@ -3169,6 +3404,9 @@ function updateHeaderButtons(currentView) {
 window.changeAdminMonth = function (delta) {
     currentAdminDate.setDate(1);
     currentAdminDate.setMonth(currentAdminDate.getMonth() + delta);
+    if (delta < 0 && typeof window.ensureHistoricalSlotsBefore === 'function') {
+        window.ensureHistoricalSlotsBefore(currentAdminDate);
+    }
     renderSlotsGridAdmin();
 }
 async function switchToStaffView() {
@@ -3234,17 +3472,19 @@ window.syncSlotsToCloud = async function syncSlotsToCloud(affectedKey = null, op
             existingShardsSnap.forEach(s => existingShardIds.add(s.id));
 
             // 🛡️ [ENHANCED SMART SHIELD]: Prevent catastrophic wipes due to partial data loads.
+            const loadedFromIso = window._invigLoadedFromIso || getCurrentAYStartIsoLocal();
+            const fullHist = Boolean(window._invigLoadedAllHistoricalSlots);
+            const relevantCloudShardCount = Array.from(existingShardIds).filter(id => fullHist || id >= loadedFromIso).length;
             const localKeyCount = Object.keys(localSlots).length;
-            const cloudShardCount = existingShardIds.size;
 
             if (affectedKey !== "FORCE_OVERWRITE" && affectedKey !== "SYSTEM_WIPE") {
-                if (localKeyCount === 0 && cloudShardCount > 0) {
+                if (localKeyCount === 0 && existingShardIds.size > 0) {
                     console.error("🛑 CRITICAL: Local slots are empty but cloud has data. Sync Blocked to prevent wipe.");
                     updateSyncStatus("Sync Blocked", "error");
                     return false;
                 }
-                if (cloudShardCount > 5 && localKeyCount < (cloudShardCount / 2)) {
-                    console.error(`🛑 CRITICAL: Partial Data Detected! Local has ${localKeyCount} keys, but Cloud has ${cloudShardCount} shards. Sync Blocked.`);
+                if (relevantCloudShardCount > 5 && localKeyCount < (relevantCloudShardCount / 2)) {
+                    console.error(`🛑 CRITICAL: Partial Data Detected! Local has ${localKeyCount} keys, but Cloud window has ${relevantCloudShardCount} shards. Sync Blocked.`);
                     updateSyncStatus("Partial Load Blocked", "error");
                     await UiModal.alert("⚠️ SYNC BLOCKED: The system detected that not all data was loaded from the server. Saving now would cause data loss. Please REFRESH the page and try again.");
                     return false;
@@ -3263,7 +3503,13 @@ window.syncSlotsToCloud = async function syncSlotsToCloud(affectedKey = null, op
             existingShardsSnap.forEach(s => existingShardsMap[s.id] = s.data().data);
 
             const allShardIdsSet = new Set([...existingShardIds, ...Object.keys(shards)]);
-            const allShardIdsArray = Array.from(allShardIdsSet);
+            const allShardIdsArray = Array.from(allShardIdsSet).filter(sid => {
+                // Protect unloaded previous academic year shards from accidental overwrite/delete during Current-AY batch updates
+                if (!fullHist && affectedKey !== "SYSTEM_WIPE" && sid < loadedFromIso && (!shards[sid] || Object.keys(shards[sid]).length === 0)) {
+                    return false;
+                }
+                return true;
+            });
             const CHUNK_SIZE = 450;
 
             for (let i = 0; i < allShardIdsArray.length; i += CHUNK_SIZE) {
@@ -4126,6 +4372,8 @@ window.calculateSlotsFromSchedule = async function () {
         if (Object.keys(cloudSlots).length > 0) {
             // 3. Update Local State
             invigilationSlots = cloudSlots;
+            window._invigLoadedAllHistoricalSlots = true;
+            window._invigLoadedFromIso = '0000-01-01';
             localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots));
             
             // 4. Update UI
@@ -8124,7 +8372,8 @@ document.getElementById('btn-staff-replace').addEventListener('click', async () 
 
 // --- MAINTENANCE: MANAGE HISTORICAL DATA ---
 
-window.openManageHistoricalDataModal = function() {
+window.openManageHistoricalDataModal = async function() {
+    await window.ensureAllHistoricalSlotsLoaded();
     const currentAY = getCurrentAcademicYear();
     const historicalAYs = {}; // label -> { acYear, recordCount }
 
@@ -8164,6 +8413,7 @@ window.openManageHistoricalDataModal = function() {
 };
 
 window.confirmDeleteHistoricalData = async function() {
+    await window.ensureAllHistoricalSlotsLoaded();
     const selectEl = document.getElementById('historical-ay-select');
     if (!selectEl) return;
     
@@ -8634,7 +8884,8 @@ window.toggleGlobalTargetLock = function () {
 // 💾 MASTER BACKUP & RESTORE SYSTEM
 // ==========================================
 
-window.downloadMasterBackup = function () {
+window.downloadMasterBackup = async function () {
+    await window.ensureAllHistoricalSlotsLoaded();
     const collegeName = collegeData ? collegeData.examCollegeName : "Exam_System";
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
 
@@ -12293,6 +12544,7 @@ function printVacationReport(data, start, end) {
 // ==========================================
 
 window.startNewAcademicYear = async function() {
+    await window.ensureAllHistoricalSlotsLoaded();
     // 1. Discover all Academic Years present in the data
     const discoveredYears = new Set();
     Object.keys(invigilationSlots).forEach(key => {
@@ -12333,7 +12585,7 @@ window.startNewAcademicYear = async function() {
     }
 
     // 5. Trigger Backup
-    downloadMasterBackup();
+    await downloadMasterBackup();
 
     // 6. Final Security Check
     const check = await UiModal.prompt(
@@ -12497,7 +12749,8 @@ window.initLivePresence = function(myEmail, myName, isAdmin) {
     });
 
     // --- ADMIN LISTENER OPTIMIZATION ---
-    if (isAdmin) {
+    const startPresenceAdminListener = () => {
+        if (!currentCollegeId || !isAdmin) return;
         console.log("🟢 Live Presence: Admin Mode (Optimized Listener)");
         
         // 1. Calculate Timestamp for "24 Hours Ago"
@@ -12548,7 +12801,11 @@ window.initLivePresence = function(myEmail, myName, isAdmin) {
                 if (typeof renderStaffTable === 'function') renderStaffTable(); 
             }, 500);
         }); // Close onSnapshot listener
+    };
+    window.resumeLivePresenceListener = startPresenceAdminListener;
 
+    if (isAdmin) {
+        startPresenceAdminListener();
     } else {
         console.log("🟢 Live Presence: Staff Mode (Broadcasting only)");
     }

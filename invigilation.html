@@ -13,9 +13,9 @@
     import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
     import {
         initializeFirestore, getFirestore, doc, getDoc, setDoc, deleteDoc,
-        collection, query, where, getDocs, orderBy,
+        collection, query, where, getDocs, orderBy, documentId,
         addDoc, updateDoc, arrayUnion, arrayRemove, deleteField,
-        onSnapshot, writeBatch
+        onSnapshot, writeBatch, persistentLocalCache, persistentMultipleTabManager
     } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
 
 
@@ -30,10 +30,20 @@
         };
 
         const app = initializeApp(firebaseConfig);
+        let invigDb;
+        try {
+            invigDb = initializeFirestore(app, {
+                localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+                experimentalAutoDetectLongPolling: true
+            });
+        } catch (fsErr) {
+            console.warn("Firestore persistent cache init failed:", fsErr);
+            invigDb = getFirestore(app);
+        }
         window.firebase = {
-            auth: getAuth(app), db: initializeFirestore(app, { experimentalAutoDetectLongPolling: true }), provider: new GoogleAuthProvider(),
+            auth: getAuth(app), db: invigDb, provider: new GoogleAuthProvider(),
             signInWithPopup, signOut, onAuthStateChanged,
-            doc, getDoc, setDoc, updateDoc, arrayUnion, arrayRemove, collection, query, where, getDocs, onSnapshot, writeBatch, deleteField
+            doc, getDoc, setDoc, updateDoc, arrayUnion, arrayRemove, collection, query, where, getDocs, documentId, onSnapshot, writeBatch, deleteField
         };
 
     </script>

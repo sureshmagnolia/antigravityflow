@@ -1478,6 +1478,11 @@ window.archiveAllToCloud = async function() {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
+    // Ensure any unhydrated past cloud sessions are loaded into IDB/localStorage on demand before archiving
+    if (typeof window.ensureAllHistoricalSessionsLoaded === 'function') {
+        await window.ensureAllHistoricalSessionsLoaded();
+    }
+
     // Load all student data from IDB
     const allStudents = await loadExamDataIDB();
     if (!allStudents || allStudents.length === 0) {

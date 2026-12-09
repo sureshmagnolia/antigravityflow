@@ -1797,6 +1797,9 @@ window.recalcInvigSlots = async function () {
                 await UiModal.alert('⚠️ Offline: Cannot recalculate invigilation slots safely without fetching latest Cloud duties & attendance first.');
                 return;
             }
+            if (typeof window.ensureAllHistoricalSessionsLoaded === 'function') {
+                await window.ensureAllHistoricalSessionsLoaded();
+            }
             const fetchedSlots = await window.fetchSlotsData();
             if (!fetchedSlots) {
                 await UiModal.alert('⚠️ Cloud Fetch Failed: Could not retrieve latest daily slot shards from Cloud. Aborted to protect existing Faculty Attendance & Volunteering.');
@@ -2205,22 +2208,35 @@ window.recalcInvigSlots = async function () {
           };
 
 // 🛡️ [AUDIT FIX] Configuration and assignments are fully awaited in preflight before UI load
-        // 7. FETCH HEAVY DATA (HYBRID V2/V1 STRATEGY)
-                const fetchHeavyData = async (options = {}) => {
-            console.log("☁️ Fetching Data (Hybrid Mode)...");
+        // 7. FETCH HEAVY DATA (ECONOMIC ACTIVE-WINDOW V2 + ON-DEMAND HISTORY FOR FIRESTORE)
+        window._hydratedCloudOpsSessions = window._hydratedCloudOpsSessions || new Set();
+        const parseSessionTsMs = (sessionKey, metaObj = null) => {
+            if (metaObj && Number.isFinite(Number(metaObj.examTimestamp))) return Number(metaObj.examTimestamp);
+            if (metaObj && Number.isFinite(Number(metaObj.timestamp))) return Number(metaObj.timestamp);
+            try {
+                const [dRaw] = String(sessionKey || '').split('|');
+                const parts = (dRaw || '').trim().replace(/[-/]/g, '.').split('.').map(Number);
+                if (parts.length >= 3) {
+                    const [d, m, y] = parts[0] > 1900 ? [parts[2], parts[1], parts[0]] : [parts[0], parts[1], parts[2]];
+                    return new Date(y < 100 ? y + 2000 : y, m - 1, d).getTime();
+                }
+            } catch (_) {}
+            return 0;
+        };
 
-            // --- 🏠 SCR5 PATTERN: LOAD LOCAL DATA IMMEDIATELY ---
+        const fetchHeavyData = async (options = {}) => {
+            console.log("☁️ Fetching Data (Economic Window Mode)...");
+
+            // --- 🏠 LOAD LOCAL DATA IMMEDIATELY ---
             const localStudents = await loadExamDataIDB() || [];
             if (localStudents.length > 0) {
                 allStudentData = localStudents;
                 console.log(`🏠 Local Students found: ${allStudentData.length}. Initializing UI...`);
-                // Force unlock tabs so user can see data while cloud connects
                 if (typeof disable_edit_data_tab === 'function') disable_edit_data_tab(false);
                 if (typeof disable_room_allotment_tab === 'function') disable_room_allotment_tab(false);
                 if (typeof populateAllExamDropdowns === 'function') populateAllExamDropdowns();
             }
 
-            // --- ☁️ STORAGE MODE (Tier 1: Master Hash Cache Shield) ---
             if (!currentCollegeData && typeof window.firebase !== 'undefined') {
                 try {
                     const { getDoc, doc } = window.firebase;
@@ -2234,71 +2250,9 @@ window.recalcInvigSlots = async function () {
             const cloudLastUpload = (currentCollegeData && currentCollegeData.lastUploadEvent) || "";
             const localLastUpload = localStorage.getItem('lastUploadEvent') || "";
 
-            // Check if local data matches cloud fingerprint
-            const hasLocalMatch = (
-                localStudents.length > 0 && 
-                (
-                    (cloudMasterHash && localMasterHash === cloudMasterHash) ||
-                    (!cloudMasterHash && cloudLastUpload && localLastUpload === cloudLastUpload)
-                )
-            );
-
-            if (hasLocalMatch) {
-                console.log(`⚡ [Tier 1 Cache Shield]: Local data matches cloud fingerprint (${cloudMasterHash || cloudLastUpload}). Bypassing Storage download!`);
-                updateSyncStatus("Synced (Instant)", "success");
-                updateLoaderProgress(72, "Student records verified. Syncing exam sessions...");
-            } else {
-                const doMasterDownload = async (reportStep = null) => {
-                    const dlRes = await downloadMasterBaseDataFromCloud(collegeId, { reportStep, cloudLastUpload });
-                    if (dlRes && dlRes.count > 0) {
-                        updateLoaderProgress(72, "Student database saved. Syncing exam sessions...");
-                    }
-                    return dlRes;
-                };
-
-                if (window._isAppFinalized && isFirebaseCloudUser()) {
-                    await runTrackedCloudSync({
-                        title: 'Downloading Latest Student Database...',
-                        detail: 'Newer student records were detected on Cloud. Downloading update...',
-                        direction: 'download',
-                        downloadBaseData: true
-                    }, doMasterDownload);
-                } else {
-                    try {
-                        updateLoaderProgress(65, "Downloading student database from cloud storage...");
-                        await doMasterDownload((msg) => updateLoaderProgress(68, msg));
-                    } catch (e) {
-                        if (isFirebaseCloudUser()) {
-                            console.warn("⚠️ Storage download interrupted/failed during startup:", e);
-                            recordPendingCloudSync({
-                                downloadBaseData: true,
-                                errorReason: formatCloudSyncErrorReason(e)
-                            });
-                            cloudSyncState.failedOnce = true;
-                            updateSyncStatus("Offline / Cached Mode", "error");
-                        } else {
-                            console.warn("⚠️ Storage empty or fetch error, proceeding to Cloud Listener...", e);
-                        }
-                    }
-                }
-            }
-
-
-            
-  
             try {
-
-                // A. TRY V2 (Modular Sessions) FIRST
-                                // A. TRY V2 (Modular Sessions) - REAL-TIME LISTENER
                 const sessionsRef = collection(db, "colleges", collegeId, "sessions");
-                
-                      // [NEW] Use onSnapshot for live global synchronization
-                if (sessionsUnsub) { sessionsUnsub(); sessionsUnsub = null; } 
-                
-            // Get timestamp for Today's Midnight
-                const todayMidnight = new Date();
-                todayMidnight.setHours(0, 0, 0, 0);
-                const midnightObj = todayMidnight.getTime();
+                if (sessionsUnsub) { sessionsUnsub(); sessionsUnsub = null; }
 
                 // 🛡️ [SYNC GUARD]: Definitive block for all cloud fetches during a Restore.
                 if (localStorage.getItem('pendingDriveRestoreSync') === 'true') {
@@ -2306,200 +2260,200 @@ window.recalcInvigSlots = async function () {
                     return;
                 }
 
-                // --- 📡 COST SAVER: Modular Session Fetch (One-Time Execution) ---
-                    const fetchOptions = {};
-                    updateLoaderProgress(78, "Syncing modular session allotments & rooms...");
-                    const sessionSnap = await cloudOpWithNetworkGuard(
-                        getDocs(sessionsRef, fetchOptions),
-                        'checking Cloud sessions list',
+                // 1. Fetch lightweight session registry from system_data/operations (keeps ALL past dates in dropdowns at 1 read)
+                const { getDoc, deleteDoc, doc, orderBy, limit } = window.firebase;
+                let knownOpsList = [];
+                try {
+                    const opsSnap = await getDoc(doc(db, "colleges", collegeId, "system_data", "operations"));
+                    if (opsSnap.exists() && opsSnap.data().examAllKnownSessions) {
+                        const rawKnown = opsSnap.data().examAllKnownSessions;
+                        knownOpsList = typeof rawKnown === 'string' ? JSON.parse(rawKnown) : rawKnown;
+                        if (!Array.isArray(knownOpsList)) knownOpsList = [];
+                    }
+                } catch (_) {}
+
+                const todayMidnight = new Date();
+                todayMidnight.setHours(0, 0, 0, 0);
+                const activeWindowCutoff = todayMidnight.getTime() - (7 * 86400000);
+
+                updateLoaderProgress(72, "Syncing active exam sessions (Today -7d to upcoming)...");
+                let sessionSnap = await cloudOpWithNetworkGuard(
+                    getDocs(options.fullHistory ? sessionsRef : query(sessionsRef, where("meta.examTimestamp", ">=", activeWindowCutoff))),
+                    'checking active Cloud sessions',
+                    20000
+                );
+
+                // If between exam seasons (no exams in last 7 days or upcoming), fetch up to 3 latest sessions instead of full table
+                if (sessionSnap.empty && !options.fullHistory) {
+                    const latestQuery = (typeof limit === 'function')
+                        ? query(sessionsRef, orderBy("meta.examTimestamp", "desc"), limit(3))
+                        : sessionsRef;
+                    sessionSnap = await cloudOpWithNetworkGuard(
+                        getDocs(latestQuery),
+                        'checking recent Cloud sessions',
                         20000
                     );
+                }
 
-                    let cloudMetaFound = false;
-                    
-                    let allAllotments = JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
-                    let allQPCodes = JSON.parse(localStorage.getItem('examQPCodes') || '{}');
-                    let allAbsentees = JSON.parse(localStorage.getItem('examAbsenteeList') || '{}');
-                    let allScribeAllotments = JSON.parse(localStorage.getItem('examScribeAllotment') || '{}');
-                    let allInvigMapping = JSON.parse(localStorage.getItem('examInvigilatorMapping') || '{}');
-                    let allStudents = [];
-
-                    if (!sessionSnap.empty) {
-                        cloudMetaFound = true;
-                        console.log(`📡 LIVE SYNC: Processing ${sessionSnap.size} session updates...`);
-                        updateLoaderProgress(85, `Processing ${sessionSnap.size} active sessions...`);
-                        
-                        const { getDoc, deleteDoc, doc } = window.firebase;
-                        const sessionsNeedingFetch = [];
-                        const localDB = await loadExamDataIDB() || [];
-                        const localSessionHashes = JSON.parse(localStorage.getItem('examLocalSessionHashes') || '{}');
-                        const localTombstones = JSON.parse(localStorage.getItem('examDeletedSessions') || '{}');
-
-                        sessionSnap.forEach(docSnap => {
-                            const s = docSnap.data();
-                            const sessionKey = `${s.date} | ${s.time}`;
-
-                            // 🛡️ TOMBSTONE GUARD: Skip and clean any cloud document that was explicitly deleted
-                            if (localTombstones[sessionKey]) {
-                                console.log(`🛡️ Skipping & purging tombstoned cloud session: ${sessionKey}`);
-                                try {
-                                    deleteDoc(doc(db, "colleges", collegeId, "sessions", docSnap.id)).catch(() => {});
-                                } catch(_) {}
-                                return;
-                            }
-                            const examTimestamp = (s.meta && s.meta.timestamp) ? s.meta.timestamp : new Date(s.date.split('.').reverse().join('-')).getTime();
-                            const isTodayOrFuture = examTimestamp >= midnightObj;
-
-                            // 1. Load Metadata (Lightweight Icons/Calendar)
-                            // 🛡️ [V3 SMART SHIELD]: Do NOT overwrite local data if we have unsaved manual changes.
-                            // This prevents "Ghosting" where cloud (empty/old) wipes out manual (new) work.
-                            
-                            const isPendingSession = (typeof hasPendingCloudSessionSync === 'function' && hasPendingCloudSessionSync(sessionKey));
-                            const isAllotmentDirty = (sessionKey === currentSessionKey && hasUnsavedAllotment) || isPendingSession;
-                            const isScribeDirty = (sessionKey === currentSessionKey && hasUnsavedScribes) || isPendingSession;
-
-                            if (s.roomAllotment && !isAllotmentDirty) {
-                                allAllotments[sessionKey] = s.roomAllotment;
-                            }
-                            if (s.qpCodes && !isPendingSession) allQPCodes[sessionKey] = s.qpCodes;
-                            if (s.absentees && !isPendingSession) allAbsentees[sessionKey] = s.absentees;
-                            
-                            if (s.scribeAllotment && !isScribeDirty) {
-                                allScribeAllotments[sessionKey] = s.scribeAllotment;
-                            }
-                            
-                            // Prevent invigilators from disappearing if they are actively being edited
-                            if (s.invigilatorMapping && !isAllotmentDirty) {
-                                allInvigMapping[sessionKey] = s.invigilatorMapping;
-                            }
-                            
-                            // 2. Identify Sessions With Newer Data on Cloud (Tier 2 Session Hash Check)
-                            if (s.meta && s.meta.studentCount > 0 && !isPendingSession) {
-                                const localCount = localDB.filter(stu => stu.Date === s.date && stu.Time === s.time).length;
-                                const cloudSHash = (s.meta && s.meta.sessionHash) || s.sessionHash;
-                                const localSHash = localSessionHashes[sessionKey];
-
-                                const needsFetch = cloudSHash 
-                                    ? (localSHash !== cloudSHash)
-                                    : (localCount !== s.meta.studentCount);
-
-                                if (needsFetch) {
-                                    console.log(`📡 [Tier 2 Fetch]: Session "${sessionKey}" has latest data on Cloud (${cloudSHash || 'count diff'}). Queuing download...`);
-                                    sessionsNeedingFetch.push({
-                                        sessionKey,
-                                        docId: docSnap.id,
-                                        cloudSHash: cloudSHash || null
-                                    });
-                                } else {
-                                    if (cloudSHash && !localSHash) {
-                                        localSessionHashes[sessionKey] = cloudSHash;
-                                    }
-                                }
-                            }
-                        });
+                // If user has a previously selected session outside the 7d window, ensure it's fetched too
+                const loadedIds = new Set();
+                const docSnapsList = [];
+                sessionSnap.forEach(d => { loadedIds.add(d.id); docSnapsList.push(d); });
+                if (typeof window.currentSessionKey === 'string' && window.currentSessionKey) {
+                    const selId = generateSessionId(window.currentSessionKey);
+                    if (selId && !loadedIds.has(selId)) {
                         try {
-                            localStorage.setItem('examLocalSessionHashes', JSON.stringify(localSessionHashes));
-                        } catch(e) {}
+                            const extraSnap = await getDoc(doc(db, "colleges", collegeId, "sessions", selId));
+                            if (extraSnap.exists()) { loadedIds.add(extraSnap.id); docSnapsList.push(extraSnap); }
+                        } catch (_) {}
+                    }
+                }
 
-                        const allKnownKeys = Array.from(sessionSnap.docs.map(d => {
-                            const sd = d.data(); return `${sd.date} | ${sd.time}`;
-                        })).filter(sk => !localTombstones[sk]);
+                let cloudMetaFound = false;
+                let allAllotments = JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
+                let allQPCodes = JSON.parse(localStorage.getItem('examQPCodes') || '{}');
+                let allAbsentees = JSON.parse(localStorage.getItem('examAbsenteeList') || '{}');
+                let allScribeAllotments = JSON.parse(localStorage.getItem('examScribeAllotment') || '{}');
+                let allInvigMapping = JSON.parse(localStorage.getItem('examInvigilatorMapping') || '{}');
+                let allStudents = [];
+
+                if (docSnapsList.length > 0 || knownOpsList.length > 0) {
+                    cloudMetaFound = docSnapsList.length > 0;
+                    console.log(`📡 Economic Sync: Processing ${docSnapsList.length} active session(s) (Registry: ${knownOpsList.length}). Past sessions load on demand.`);
+                    updateLoaderProgress(82, `Processing ${docSnapsList.length} active session(s)...`);
+
+                    const sessionsNeedingFetch = [];
+                    const localDB = localStudents;
+                    const localSessionHashes = JSON.parse(localStorage.getItem('examLocalSessionHashes') || '{}');
+                    const localTombstones = JSON.parse(localStorage.getItem('examDeletedSessions') || '{}');
+                    const existingKnown = (() => {
+                        try { return JSON.parse(localStorage.getItem('examAllKnownSessions') || '[]'); } catch (_) { return []; }
+                    })();
+                    const allHistoricalMeta = (() => {
+                        try { return JSON.parse(localStorage.getItem('examHistoricalMeta') || '{}'); } catch (_) { return {}; }
+                    })();
+
+                    const mergedKnownSet = new Set([
+                        ...(Array.isArray(knownOpsList) ? knownOpsList : []),
+                        ...(Array.isArray(existingKnown) ? existingKnown : [])
+                    ]);
+
+                    docSnapsList.forEach(docSnap => {
+                        const s = docSnap.data();
+                        const sessionKey = `${s.date} | ${s.time}`;
+
+                        if (localTombstones[sessionKey]) {
+                            console.log(`🛡️ Skipping & purging tombstoned cloud session: ${sessionKey}`);
+                            try { deleteDoc(doc(db, "colleges", collegeId, "sessions", docSnap.id)).catch(() => {}); } catch(_) {}
+                            return;
+                        }
+
+                        mergedKnownSet.add(sessionKey);
+                        window._hydratedCloudOpsSessions.add(sessionKey);
+                        const ts = parseSessionTsMs(sessionKey, s.meta);
+                        if (s.meta) {
+                            allHistoricalMeta[sessionKey] = {
+                                studentCount: s.meta.studentCount || 0,
+                                normalCount: s.meta.normalCount || 0,
+                                scribeCount: s.meta.scribeCount || 0,
+                                examTimestamp: ts || 0
+                            };
+                        }
+
+                        const isPendingSession = (typeof hasPendingCloudSessionSync === 'function' && hasPendingCloudSessionSync(sessionKey));
+                        const isAllotmentDirty = (sessionKey === currentSessionKey && hasUnsavedAllotment) || isPendingSession;
+                        const isScribeDirty = (sessionKey === currentSessionKey && hasUnsavedScribes) || isPendingSession;
+
+                        if (s.roomAllotment && !isAllotmentDirty) allAllotments[sessionKey] = s.roomAllotment;
+                        if (s.qpCodes && !isPendingSession) allQPCodes[sessionKey] = s.qpCodes;
+                        if (s.absentees && !isPendingSession) allAbsentees[sessionKey] = s.absentees;
+                        if (s.scribeAllotment && !isScribeDirty) allScribeAllotments[sessionKey] = s.scribeAllotment;
+                        if (s.invigilatorMapping && !isAllotmentDirty) allInvigMapping[sessionKey] = s.invigilatorMapping;
+
+                        if (s.meta && s.meta.studentCount > 0 && !isPendingSession) {
+                            const localCount = localDB.filter(stu => stu.Date === s.date && stu.Time === s.time).length;
+                            const cloudSHash = (s.meta && s.meta.sessionHash) || s.sessionHash;
+                            const localSHash = localSessionHashes[sessionKey];
+                            const needsFetch = cloudSHash ? (localSHash !== cloudSHash) : (localCount !== s.meta.studentCount);
+                            if (needsFetch) {
+                                console.log(`📡 [Tier 2 Fetch]: Session "${sessionKey}" has latest data on Cloud (${cloudSHash || 'count diff'}). Queuing download...`);
+                                sessionsNeedingFetch.push({ sessionKey, docId: docSnap.id, cloudSHash: cloudSHash || null });
+                            } else if (cloudSHash && !localSHash) {
+                                localSessionHashes[sessionKey] = cloudSHash;
+                            }
+                        }
+                    });
+
+                    const allKnownKeys = Array.from(mergedKnownSet).filter(sk => sk && !localTombstones[sk]);
+                    Object.keys(localTombstones).forEach(tk => { delete allHistoricalMeta[tk]; });
+                    try {
                         localStorage.setItem('examAllKnownSessions', JSON.stringify(allKnownKeys));
-
-                        // --- HISTORICAL META STORE (Enables past date dropdown) ---
-                        const allHistoricalMeta = {};
-                        sessionSnap.forEach(docSnap => {
-                            const sd = docSnap.data();
-                            const sk = `${sd.date} | ${sd.time}`;
-                            if (localTombstones[sk]) return;
-                            if (sd.meta) allHistoricalMeta[sk] = {
-                                studentCount: sd.meta.studentCount || 0,
-                                normalCount: sd.meta.normalCount || 0,
-                                scribeCount: sd.meta.scribeCount || 0,
-                                examTimestamp: sd.meta.examTimestamp || 0
-                            };
-                        });
                         localStorage.setItem('examHistoricalMeta', JSON.stringify(allHistoricalMeta));
-                        // ----------------------------------------------------------
+                        localStorage.setItem('examLocalSessionHashes', JSON.stringify(localSessionHashes));
+                        if (cloudLastUpload && !localLastUpload) localStorage.setItem('lastUploadEvent', cloudLastUpload);
+                    } catch(e) {}
 
-                        if (sessionsNeedingFetch.length > 0) {
-                            const persistDownloadedSessions = async () => {
-                                if (allStudents.length === 0) return;
-                                const updatedSessions = new Set(allStudents.map(s => `${s.Date} | ${s.Time}`));
-                                const currentLocal = await loadExamDataIDB() || localDB;
-                                const keptLocal = currentLocal.filter(s => !updatedSessions.has(`${s.Date} | ${s.Time}`));
-                                const merged = [...keptLocal, ...allStudents];
-                                allStudentData = merged;
-                                await saveExamDataIDB(merged, true);
-                                try {
-                                    localStorage.setItem('examLocalSessionHashes', JSON.stringify(localSessionHashes));
-                                } catch(_) {}
-                                console.log(`🛡️ [Live Sync]: Session-Aware Merge Complete. Cleansed and synced ${allStudents.length} records.`);
-                            };
+                    if (sessionsNeedingFetch.length > 0) {
+                        const persistDownloadedSessions = async () => {
+                            if (allStudents.length === 0) return;
+                            const updatedSessions = new Set(allStudents.map(s => `${s.Date} | ${s.Time}`));
+                            const currentLocal = await loadExamDataIDB() || localDB;
+                            const keptLocal = currentLocal.filter(s => !updatedSessions.has(`${s.Date} | ${s.Time}`));
+                            const merged = [...keptLocal, ...allStudents];
+                            allStudentData = merged;
+                            await saveExamDataIDB(merged, true);
+                            try { localStorage.setItem('examLocalSessionHashes', JSON.stringify(localSessionHashes)); } catch(_) {}
+                            console.log(`🛡️ [Live Sync]: Session-Aware Merge Complete. Synced ${allStudents.length} active records.`);
+                        };
 
-                            const downloadSessionsTask = async (reportStep = null) => {
-                                try {
-                                    for (let idx = 0; idx < sessionsNeedingFetch.length; idx++) {
-                                        const item = sessionsNeedingFetch[idx];
-                                        const pct = Math.round(((idx + 1) / sessionsNeedingFetch.length) * 85);
-                                        reportStep?.(`Downloading session ${idx + 1}/${sessionsNeedingFetch.length}: ${item.sessionKey}...`, pct);
-                                        const fetchedStudents = await readSessionStudentsDoc(db, currentCollegeId, item.docId, { reportStep });
-                                        if (fetchedStudents.length > 0) {
-                                            allStudents.push(...fetchedStudents);
-                                            if (item.cloudSHash) {
-                                                localSessionHashes[item.sessionKey] = item.cloudSHash;
-                                            }
-                                        }
-                                    }
-                                } finally {
-                                    if (allStudents.length > 0) {
-                                        await persistDownloadedSessions();
+                        const downloadSessionsTask = async (reportStep = null) => {
+                            try {
+                                for (let idx = 0; idx < sessionsNeedingFetch.length; idx++) {
+                                    const item = sessionsNeedingFetch[idx];
+                                    const pct = Math.round(((idx + 1) / sessionsNeedingFetch.length) * 85);
+                                    reportStep?.(`Downloading session ${idx + 1}/${sessionsNeedingFetch.length}: ${item.sessionKey}...`, pct);
+                                    const fetchedStudents = await readSessionStudentsDoc(db, currentCollegeId, item.docId, { reportStep });
+                                    if (fetchedStudents.length > 0) {
+                                        allStudents.push(...fetchedStudents);
+                                        if (item.cloudSHash) localSessionHashes[item.sessionKey] = item.cloudSHash;
                                     }
                                 }
-                            };
+                            } finally {
+                                if (allStudents.length > 0) await persistDownloadedSessions();
+                            }
+                        };
 
-                            if (window._isAppFinalized && isFirebaseCloudUser()) {
-                                await runTrackedCloudSync({
-                                    title: 'Downloading Latest Session Data...',
-                                    detail: `Fetching updated records for ${sessionsNeedingFetch.length} session(s) from Cloud.`,
-                                    direction: 'download',
-                                    downloadSessions: sessionsNeedingFetch.map(x => x.sessionKey)
-                                }, downloadSessionsTask);
-                            } else {
-                                try {
-                                    await downloadSessionsTask((msg) => updateLoaderProgress(88, msg));
-                                } catch (dlErr) {
-                                    if (isFirebaseCloudUser()) {
-                                        console.warn("⚠️ Session download interrupted during startup:", dlErr);
-                                        const downloadedSet = new Set(allStudents.map(s => `${s.Date} | ${s.Time}`));
-                                        const failedKeys = sessionsNeedingFetch
-                                            .map(x => x.sessionKey)
-                                            .filter(sk => !downloadedSet.has(sk));
-                                        if (failedKeys.length > 0) {
-                                            recordPendingCloudSync({
-                                                downloadSessions: failedKeys,
-                                                errorReason: formatCloudSyncErrorReason(dlErr)
-                                            });
-                                            cloudSyncState.failedOnce = true;
-                                        }
+                        if (window._isAppFinalized && isFirebaseCloudUser()) {
+                            await runTrackedCloudSync({
+                                title: 'Downloading Latest Session Data...',
+                                detail: `Fetching updated records for ${sessionsNeedingFetch.length} active session(s) from Cloud.`,
+                                direction: 'download',
+                                downloadSessions: sessionsNeedingFetch.map(x => x.sessionKey)
+                            }, downloadSessionsTask);
+                        } else {
+                            try {
+                                await downloadSessionsTask((msg) => updateLoaderProgress(88, msg));
+                            } catch (dlErr) {
+                                if (isFirebaseCloudUser()) {
+                                    console.warn("⚠️ Session download interrupted during startup:", dlErr);
+                                    const downloadedSet = new Set(allStudents.map(s => `${s.Date} | ${s.Time}`));
+                                    const failedKeys = sessionsNeedingFetch.map(x => x.sessionKey).filter(sk => !downloadedSet.has(sk));
+                                    if (failedKeys.length > 0) {
+                                        recordPendingCloudSync({ downloadSessions: failedKeys, errorReason: formatCloudSyncErrorReason(dlErr) });
+                                        cloudSyncState.failedOnce = true;
                                     }
                                 }
                             }
                         }
-                    } else {
-                        console.log("⚠️ Cloud sessions clean. Checking for local metadata fallback...");
                     }
 
-                    // --- 🏠 UI REFRESH (Works even if cloud is empty) ---
-                    const hasMetadata = cloudMetaFound || Object.keys(allAllotments).length > 0 || (allStudentData && allStudentData.length > 0);
-                    
+                    // 🏠 UI REFRESH
+                    const hasMetadata = cloudMetaFound || Object.keys(allAllotments).length > 0 || (allStudentData && allStudentData.length > 0) || allKnownKeys.length > 0;
                     if (hasMetadata) {
-                        // 1. Unlock Tabs
                         if (typeof disable_edit_data_tab === 'function') disable_edit_data_tab(false);
                         if (typeof disable_room_allotment_tab === 'function') disable_room_allotment_tab(false);
                         if (typeof disable_all_report_buttons === 'function') disable_all_report_buttons(false);
 
-                        // 2. Store Metadata (Safe Sets + immediate Vault Tiering for >10 sessions)
                         if (cloudMetaFound) {
                             safeSetItem('examRoomAllotment', JSON.stringify(allAllotments));
                             if (typeof initTwoTierStorageShield === 'function') {
@@ -2507,66 +2461,64 @@ window.recalcInvigSlots = async function () {
                             }
                             safeSetItem('examQPCodes', JSON.stringify(allQPCodes));
                             safeSetItem('examAbsenteeList', JSON.stringify(allAbsentees));
-                            
-                            // FIX: Persistent Protection Logic (Merged across Refreshes)
-                            // 🧬 SCR5-ACCURATE MERGE: Final data protection
-                            // We already initialized allScribeAllotments with local data (Line 1383), 
-                            // and the loop updated it with cloud data. No extra wipe-logic needed!
-                            
-                            // 🧬 SCR5-STABLE: Unlocked Modular Persistence
-                            // Standardize storage using the SCRIBE_ALLOTMENT_KEY constant
                             if (typeof SCRIBE_ALLOTMENT_KEY !== 'undefined') {
                                 safeSetItem(SCRIBE_ALLOTMENT_KEY, JSON.stringify(allScribeAllotments));
                             } else {
                                 safeSetItem('examScribeAllotment', JSON.stringify(allScribeAllotments));
                             }
-                            // Also unify Invigilator mapping to prevent similar conflicts
                             safeSetItem('examInvigilatorMapping', JSON.stringify(allInvigMapping));
-                            
-                            // 🚀 GLOBAL REFRESH: Signal that data is ready
-                            hasUnsavedScribes = false; 
-
-
-
-                        } else {
-                            // Local Fallback: Identify sessions from allStudentData if cloud is empty
-                            const sessions = new Set(allStudentData.map(s => `${s.Date} | ${s.Time}`));
-                            if (sessions.size > 0 && !localStorage.getItem('examAllKnownSessions')) {
-                                localStorage.setItem('examAllKnownSessions', JSON.stringify(Array.from(sessions)));
-                            }
+                            hasUnsavedScribes = false;
                         }
 
-                        // 3. Refresh Components
                         if (typeof populateAllExamDropdowns === 'function') populateAllExamDropdowns();
                         if (typeof updateDashboard === 'function') updateDashboard();
-                        
-                        // ✅ SYNC COMPLETE: Reset unsaved flag
                         hasUnsavedScribes = false;
-
                         if (typeof updateAllotmentDisplay === 'function') updateAllotmentDisplay();
                         if (typeof renderInvigilationPanel === 'function') renderInvigilationPanel();
-                        
-                        // ✅ ROBUST UI WAKE-UP: Force visibility for Scribes and Invigilators
                         if (typeof loadScribeAllotment === 'function') {
                             const activeSession = (typeof allotmentSessionSelect !== 'undefined') ? allotmentSessionSelect.value : null;
-                            if (activeSession) {
-                                loadScribeAllotment(activeSession);
-                            } else {
-                                // Fallback: load based on current session global if dropdown isn't ready
-                                if (window.currentSessionKey) loadScribeAllotment(window.currentSessionKey);
-                            }
+                            if (activeSession) loadScribeAllotment(activeSession);
+                            else if (window.currentSessionKey) loadScribeAllotment(window.currentSessionKey);
                         }
-
                     }
 
                     updateSyncStatus("Synced (Live)", "success");
-                    updateLoaderProgress(92, "Room allotments and invigilators updated.");
+                    updateLoaderProgress(92, "Active exam sessions synchronized.");
+                } else {
+                    // V2 sessions empty -> Fallback to Tier 1 Storage (examBaseData.json) then V1 Chunks
+                    console.log("⚠️ Cloud sessions empty. Checking Storage / V1 fallback...");
+                    const hasLocalMatch = (
+                        localStudents.length > 0 &&
+                        ((cloudMasterHash && localMasterHash === cloudMasterHash) ||
+                         (!cloudMasterHash && cloudLastUpload && localLastUpload === cloudLastUpload))
+                    );
 
-                // Check for V1 Fallback if sessions collection doesn't exist
-                const sessionSnapCheck = await getDocs(sessionsRef);
-                if (sessionSnapCheck.empty) {
-                    // B. FALLBACK TO V1 (Legacy Chunks)
-                    console.log("⚠️ V2 EMPTY. Falling back to V1 Chunks...");
+                    if (!hasLocalMatch) {
+                        const doMasterDownload = async (reportStep = null) => {
+                            const dlRes = await downloadMasterBaseDataFromCloud(collegeId, { reportStep, cloudLastUpload });
+                            if (dlRes && dlRes.count > 0) updateLoaderProgress(72, "Student database saved.");
+                            return dlRes;
+                        };
+                        if (window._isAppFinalized && isFirebaseCloudUser()) {
+                            await runTrackedCloudSync({
+                                title: 'Downloading Latest Student Database...',
+                                detail: 'Newer student records were detected on Cloud. Downloading update...',
+                                direction: 'download',
+                                downloadBaseData: true
+                            }, doMasterDownload);
+                        } else {
+                            try {
+                                updateLoaderProgress(65, "Downloading student database from cloud storage...");
+                                await doMasterDownload((msg) => updateLoaderProgress(68, msg));
+                            } catch (e) {
+                                if (isFirebaseCloudUser()) {
+                                    recordPendingCloudSync({ downloadBaseData: true, errorReason: formatCloudSyncErrorReason(e) });
+                                    cloudSyncState.failedOnce = true;
+                                    updateSyncStatus("Offline / Cached Mode", "error");
+                                }
+                            }
+                        }
+                    }
 
                     const dataColRef = collection(db, "colleges", collegeId, "data");
                     const q = query(dataColRef, orderBy("index"));
@@ -2581,13 +2533,11 @@ window.recalcInvigSlots = async function () {
                         if (bulkData['examRoomAllotment']) localStorage.setItem('examRoomAllotment', bulkData['examRoomAllotment']);
                         if (bulkData['examBaseData']) {
                             const parsedStudents = JSON.parse(bulkData['examBaseData']);
-                            allStudentData = parsedStudents; // <-- Hydrate Memory
-                            await saveExamDataIDB(parsedStudents, true); // ⚡ BUG FIX: Stop Infinite Cloud Bounce                            
-                            // <-- 
+                            allStudentData = parsedStudents;
+                            await saveExamDataIDB(parsedStudents, true);
                             const sessions = new Set(parsedStudents.map(s => `${s.Date} | ${s.Time}`));
                             localStorage.setItem('examAllKnownSessions', JSON.stringify(Array.from(sessions)));
                         }
-
                         updateSyncStatus("Synced (V1)", "success");
                     } else {
                         updateSyncStatus("Synced (Empty)", "success");
@@ -2632,12 +2582,11 @@ loadInitialData();
         };
 
         window.refreshCloudStartupSync = async ({ reportStep = null, throwOnError = false } = {}) => {
-            reportStep?.("Refreshing configuration, rosters, and sessions from Cloud...", 35);
+            reportStep?.("Refreshing configuration and rosters from Cloud...", 35);
             const preflightTasks = [
                 typeof fetchSettingsData === 'function' ? fetchSettingsData() : Promise.resolve(),
                 typeof fetchAllocationData === 'function' ? fetchAllocationData() : Promise.resolve(),
                 typeof fetchStaffData === 'function' ? fetchStaffData() : Promise.resolve(),
-                typeof fetchSlotsData === 'function' ? fetchSlotsData() : Promise.resolve(),
                 typeof loadGlobalScribeList === 'function' ? loadGlobalScribeList() : Promise.resolve(),
                 typeof fetchTombstoneData === 'function' ? fetchTombstoneData() : Promise.resolve()
             ];
@@ -2646,19 +2595,18 @@ loadInitialData();
             } else {
                 await Promise.all(preflightTasks);
             }
-            reportStep?.("Synchronizing exam sessions from Cloud...", 70);
+            reportStep?.("Synchronizing active exam sessions from Cloud...", 70);
             await fetchHeavyData({ throwOnError });
         };
 
        (async () => {
-        updateLoaderProgress(48, "Syncing staff & invigilation rosters...");
+        updateLoaderProgress(48, "Syncing configuration & staff roster...");
         let startupFailed = false;
         try {
             await Promise.all([
                 typeof fetchSettingsData === 'function' ? fetchSettingsData() : Promise.resolve(),
                 typeof fetchAllocationData === 'function' ? fetchAllocationData() : Promise.resolve(),
                 typeof fetchStaffData === 'function' ? fetchStaffData() : Promise.resolve(),
-                typeof fetchSlotsData === 'function' ? fetchSlotsData() : Promise.resolve(),
                 typeof loadGlobalScribeList === 'function' ? loadGlobalScribeList() : Promise.resolve(),
                 typeof fetchTombstoneData === 'function' ? fetchTombstoneData() : Promise.resolve()
             ]);
@@ -2746,20 +2694,52 @@ async function readSessionStudentsDoc(db, cid, docId, options = {}) {
     return Array.isArray(data.students) ? data.students : [];
 }
 
-// ⚡ ON-DEMAND PAST EXAM FETCH ENGINE (Runs guarded download ONLY when local data missing & user has Cloud)
+// ⚡ ON-DEMAND PAST EXAM FETCH ENGINE (Runs guarded download ONLY when local data/ops missing & user has Cloud)
 window.fetchHeavyDataOnDemand = async function(sessionKey, options = {}) {
-    if (!sessionKey || !isFirebaseCloudUser()) return;
-    
+    if (!sessionKey || !isFirebaseCloudUser()) return { ok: true, local: true };
+
     const [date, time] = sessionKey.split(' | ');
-    const hasLocals = !options.forceDownload && allStudentData.some(s => s.Date === (date || '').trim() && s.Time === (time || '').trim());
-    if (hasLocals) return { ok: true, cached: true };
+    const cleanD = (date || '').trim();
+    const cleanT = (time || '').trim();
+    const hasLocalStudents = !options.forceDownload && allStudentData.some(s => (s.Date || '').trim() === cleanD && (s.Time || '').trim() === cleanT);
+
+    window._hydratedCloudOpsSessions = window._hydratedCloudOpsSessions || new Set();
+    let hasLocalOps = !options.forceDownload && window._hydratedCloudOpsSessions.has(sessionKey);
+    if (!hasLocalOps && !options.forceDownload) {
+        try {
+            const localAllots = JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
+            if (Array.isArray(localAllots[sessionKey]) && localAllots[sessionKey].length > 0) {
+                hasLocalOps = true;
+            } else if (typeof window.getRoomAllotmentIDB === 'function') {
+                const v = await window.getRoomAllotmentIDB(sessionKey).catch(() => null);
+                if (Array.isArray(v) && v.length > 0) hasLocalOps = true;
+            }
+            if (hasLocalOps) window._hydratedCloudOpsSessions.add(sessionKey);
+        } catch (_) {}
+    }
+
+    const needStudents = !hasLocalStudents;
+    const needOps = (options.includeOps !== false) && !hasLocalOps;
+    if (!needStudents && !needOps) return { ok: true, cached: true };
 
     const sessionIdStr = generateSessionId(sessionKey);
-    updateSyncStatus("Downloading Past Exam Archive...", "neutral");
+    updateSyncStatus("Downloading Session Data...", "neutral");
 
     const performOnDemandDownload = async (reportStep = null) => {
         const { getDoc, doc, db, collection, query, orderBy, getDocs } = window.firebase;
         const cid = getActiveCollegeId();
+
+        if (needOps && typeof window.fetchSessionOpsForSession === 'function') {
+            reportStep?.(`Loading allotments & QP codes (${sessionKey})...`, 12);
+            await window.fetchSessionOpsForSession(sessionKey);
+            window._hydratedCloudOpsSessions.add(sessionKey);
+        }
+
+        if (!needStudents) {
+            updateSyncStatus("Session Ready!", "success");
+            return { ok: true, opsOnly: true };
+        }
+
         console.log(`📡 Fetching historical data for ID: [${sessionIdStr}]`);
 
         reportStep?.(`Checking Cloud records for ${sessionKey}...`, 20);
@@ -2867,6 +2847,58 @@ window.fetchHeavyDataOnDemand = async function(sessionKey, options = {}) {
         if (options.throwOnError || cloudSyncState.activeTrackedDepth > 0) throw e;
         return { ok: false, error: e };
     }
+};
+
+// ⚡ ON-DEMAND FULL HISTORY LOADER (Triggered ONLY for Multi-Session Reports, Global Search, Full Backup CSV/JSON, Global Rename, Cloud Archive, Recalc Slots)
+window.ensureAllHistoricalSessionsLoaded = async function(options = {}) {
+    if (!isFirebaseCloudUser() || !navigator.onLine) return { ok: true, skipped: true };
+
+    const historicalMeta = (() => {
+        try { return JSON.parse(localStorage.getItem('examHistoricalMeta') || '{}'); } catch (_) { return {}; }
+    })();
+    const knownList = (() => {
+        try { return JSON.parse(localStorage.getItem('examAllKnownSessions') || '[]'); } catch (_) { return []; }
+    })();
+    const tombstones = (() => {
+        try { return JSON.parse(localStorage.getItem('examDeletedSessions') || '{}'); } catch (_) { return {}; }
+    })();
+
+    const allSessions = Array.from(new Set([...knownList, ...Object.keys(historicalMeta)])).filter(sk => sk && !tombstones[sk]);
+    if (allSessions.length === 0) return { ok: true, downloaded: 0 };
+
+    window._hydratedCloudOpsSessions = window._hydratedCloudOpsSessions || new Set();
+    const localAllots = (() => {
+        try { return JSON.parse(localStorage.getItem('examRoomAllotment') || '{}'); } catch (_) { return {}; }
+    })();
+    const vaultedKeys = (typeof window.getAllAllotmentsIDB === 'function')
+        ? new Set(Object.keys((await window.getAllAllotmentsIDB().catch(() => ({}))) || {}))
+        : new Set();
+
+    const missingKeys = allSessions.filter(sk => {
+        const [d, t] = sk.split(' | ');
+        const cleanD = (d || '').trim();
+        const cleanT = (t || '').trim();
+        const expectedCount = historicalMeta[sk]?.studentCount ?? null;
+        const hasStudents = (expectedCount === 0) || allStudentData.some(s => (s.Date || '').trim() === cleanD && (s.Time || '').trim() === cleanT);
+        const hasOps = window._hydratedCloudOpsSessions.has(sk) || (Array.isArray(localAllots[sk]) && localAllots[sk].length > 0) || vaultedKeys.has(sk);
+        return !hasStudents || !hasOps;
+    });
+
+    if (missingKeys.length === 0) return { ok: true, downloaded: 0 };
+
+    return await runTrackedCloudSync({
+        title: 'Loading Full Historical Data...',
+        detail: `Fetching ${missingKeys.length} archived session(s) on demand for this operation.`,
+        direction: 'download',
+        downloadSessions: missingKeys
+    }, async (reportStep) => {
+        for (let i = 0; i < missingKeys.length; i++) {
+            const sk = missingKeys[i];
+            reportStep?.(`Downloading past session ${i + 1}/${missingKeys.length}: ${sk}...`, Math.round(((i + 1) / missingKeys.length) * 90));
+            await window.fetchHeavyDataOnDemand(sk, { silentTracked: true, throwOnError: true, reportStep });
+        }
+        return { ok: true, downloaded: missingKeys.length };
+    });
 };
 
     
@@ -9058,6 +9090,11 @@ let html = "";
             getRoomCapacitiesFromStorage();
             loadQPCodes();
 
+            const filterFutureOnly = document.getElementById('filter-future-only');
+            if (filterAllRadio.checked && !(filterFutureOnly && filterFutureOnly.checked) && typeof window.ensureAllHistoricalSessionsLoaded === 'function') {
+                await window.ensureAllHistoricalSessionsLoaded();
+            }
+
             // 🛡️ UNIFIED PIPELINE (V8): Read actual database with Vault support
             const allAllotments = (typeof window.getFullRoomAllotments === 'function')
                 ? await window.getFullRoomAllotments(filterSessionRadio.checked ? sessionKey : null)
@@ -11002,6 +11039,11 @@ let html = "";
                 currentCollegeName = localStorage.getItem(COLLEGE_NAME_KEY) || "University of Calicut";
                 getRoomCapacitiesFromStorage();
                 loadQPCodes();
+
+            const filterFutureOnly = document.getElementById('filter-future-only');
+            if (filterAllRadio.checked && !(filterFutureOnly && filterFutureOnly.checked) && typeof window.ensureAllHistoricalSessionsLoaded === 'function') {
+                await window.ensureAllHistoricalSessionsLoaded();
+            }
 
             // 🛡️ UNIFIED PIPELINE (V8): Read actual database with Vault support
             const allAllotments = (typeof window.getFullRoomAllotments === 'function')
@@ -14601,29 +14643,18 @@ window.real_populate_qp_code_session_dropdown = function () {
 
     if (masterDownloadBtn) {
         masterDownloadBtn.addEventListener('click', async () => {
-            if (!allStudentData || allStudentData.length === 0) {
-                await UiModal.alert("No data available to export.");
-                return;
-            }
-
-        masterDownloadBtn.textContent = "Gathering Data...";
+            masterDownloadBtn.textContent = "Gathering Data...";
             masterDownloadBtn.disabled = true;
 
-            // --- FETCH ALL HISTORICAL STUDENT DATA BEFORE EXPORTING ---
-            const historicalMeta = JSON.parse(localStorage.getItem('examHistoricalMeta') || '{}');
-            const allKnownSessions = Object.keys(historicalMeta);
-            let fetchCount = 0;
-
-            for (const sessionKey of allKnownSessions) {
-                const [d, t] = sessionKey.split(' | ');
-                const alreadyLoaded = allStudentData.some(s => s.Date === d.trim() && s.Time === t.trim());
-                if (!alreadyLoaded) {
-                    fetchCount++;
-                    masterDownloadBtn.textContent = `Fetching session ${fetchCount}/${allKnownSessions.length}...`;
-                    await window.fetchHeavyDataOnDemand(sessionKey);
-                    // Small breathing space to prevent network congestion
-                    await new Promise(r => setTimeout(r, 300));
-                }
+            // --- FETCH ALL HISTORICAL STUDENT DATA ON DEMAND BEFORE EXPORTING ---
+            if (typeof window.ensureAllHistoricalSessionsLoaded === 'function') {
+                await window.ensureAllHistoricalSessionsLoaded();
+            }
+            if (!allStudentData || allStudentData.length === 0) {
+                masterDownloadBtn.textContent = "Master Data CSV";
+                masterDownloadBtn.disabled = false;
+                await UiModal.alert("No data available to export.");
+                return;
             }
             masterDownloadBtn.textContent = "Building CSV...";
             // ----------------------------------------------------------
@@ -19717,14 +19748,21 @@ Are you sure you want to update these records?
     const searchSessionContainer = document.getElementById('search-session-container');
 
     // 0. Toggle Search Modes
-    function toggleSearchMode() {
+    async function toggleSearchMode() {
         studentSearchInput.value = '';
         studentSearchAutocomplete.classList.add('hidden');
         studentSearchStatus.textContent = '';
 
         if (searchModeGlobalRadio.checked) {
-            // Global Mode
+            // Global Mode — ensure all past sessions are hydrated on demand before indexing
             searchSessionContainer.classList.add('hidden');
+            studentSearchInput.disabled = true;
+            studentSearchInput.placeholder = "Loading full student database...";
+            studentSearchStatus.textContent = "Loading all sessions on demand...";
+            if (typeof window.ensureAllHistoricalSessionsLoaded === 'function') {
+                await window.ensureAllHistoricalSessionsLoaded();
+                if (typeof updateUniqueStudentList === 'function') updateUniqueStudentList();
+            }
             studentSearchInput.disabled = false;
             studentSearchInput.placeholder = "Search entire database (RegNo or Name)...";
             studentSearchStatus.textContent = "Searching across ALL sessions.";
@@ -29364,6 +29402,12 @@ if (displayLoc) {
         }
 
         try {
+            if (typeof window.ensureAllHistoricalSessionsLoaded === 'function') {
+                await window.ensureAllHistoricalSessionsLoaded();
+            }
+            if (isFirebaseCloudUser() && navigator.onLine && typeof window.fetchSlotsData === 'function') {
+                await window.fetchSlotsData();
+            }
             const backup = {};
             // Gather all data defined in your ALL_DATA_KEYS constant
             if (typeof ALL_DATA_KEYS !== 'undefined' && Array.isArray(ALL_DATA_KEYS)) {
@@ -31606,6 +31650,9 @@ window.toggleExamRenameLock = async function() {
 
     if (isLocked) {
         // --- UNLOCKING ---
+        if (typeof window.ensureAllHistoricalSessionsLoaded === 'function') {
+            await window.ensureAllHistoricalSessionsLoaded();
+        }
         let students = allStudentData;
         if ((!students || students.length === 0) && typeof loadExamDataIDB === 'function') {
             try {
