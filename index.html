@@ -21,7 +21,7 @@
     <script async defer src="https://apis.google.com/js/api.js" onload="gapiLoaded()"></script>
     <script async defer src="https://accounts.google.com/gsi/client" onload="gisLoaded()"></script>
 
-    <link rel="stylesheet" href="style.css?v=20251206_1315">
+    <link rel="stylesheet" href="style.css?v=12.8.88">
 
     <script src="remuneration.js?v=20251206_1315"></script>
     <script src="university_proforma.js?v=12.8.85"></script>
@@ -143,6 +143,29 @@
         <div id="loader-percentage" class="mt-2 text-xs font-bold text-indigo-700 tracking-wider">0%</div>
       
     
+    </div>
+
+    <!-- ☁️ CLOUD SYNC FULL-SCREEN BLUR OVERLAY (Firebase Users Only — 1st Attempt) -->
+    <div id="cloud-sync-blur-overlay"
+        class="fixed inset-0 z-[950] hidden bg-gray-900/55 backdrop-blur-md flex items-center justify-center p-4 transition-opacity duration-200"
+        role="status" aria-live="polite" aria-busy="true">
+        <div class="bg-white/95 border border-indigo-100 rounded-2xl shadow-2xl max-w-sm w-full p-6 text-center relative overflow-hidden">
+            <div class="mx-auto mb-4 w-16 h-16 relative flex items-center justify-center">
+                <div id="cloud-sync-blur-spinner" class="absolute inset-0 rounded-full border-4 border-indigo-100 border-t-indigo-600 border-r-indigo-500 animate-spin"></div>
+                <div id="cloud-sync-blur-icon" class="w-11 h-11 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center shadow-inner">
+                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" class="w-6 h-6">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M12 16.5V9.75m0 0 3 3m-3-3-3 3M6.75 19.5a4.5 4.5 0 0 1-1.41-8.775 5.25 5.25 0 0 1 10.233-2.33 3 3 0 0 1 3.758 3.848A3.752 3.752 0 0 1 18 19.5H6.75Z" />
+                    </svg>
+                </div>
+            </div>
+            <h3 id="cloud-sync-blur-title" class="text-lg font-extrabold text-gray-900 tracking-tight">Syncing to Cloud...</h3>
+            <p id="cloud-sync-blur-detail" class="text-xs text-gray-600 mt-1.5 leading-relaxed">Uploading your changes to Firebase Cloud. Please wait until confirmation.</p>
+            <div class="w-full h-2 mt-4 bg-indigo-100 rounded-full overflow-hidden shadow-inner relative">
+                <div id="cloud-sync-blur-progress-fill" class="h-full bg-indigo-600 transition-all duration-300 ease-out rounded-full" style="width: 15%"></div>
+                <div id="cloud-sync-blur-runner" class="cloud-sync-blur-runner absolute inset-y-0 left-0"></div>
+            </div>
+            <div id="cloud-sync-blur-step" class="mt-2.5 text-[11px] font-semibold text-indigo-700">Connecting to Firebase...</div>
+        </div>
     </div>
 
     <!-- 🔒 SECURITY LOCK SCREEN (z-90 sits right below the z-100 loader) -->
@@ -337,6 +360,35 @@
             </button>
         </div>
     </header>
+
+    <!-- ⚠️ CONSPICUOUS TOP BAR FOR FAILED / RETRYING CLOUD SYNCS (Firebase Users Only) -->
+    <div id="cloud-sync-top-banner"
+        class="hidden shrink-0 w-full z-40 relative bg-amber-50 border-b border-amber-300 text-amber-950 shadow-md transition-colors duration-200"
+        role="region" aria-live="polite">
+        <div id="cloud-sync-top-bar-anim" class="hidden h-1.5 w-full bg-indigo-100 overflow-hidden relative">
+            <div class="cloud-sync-progress-runner"></div>
+        </div>
+        <div class="max-w-7xl mx-auto px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2.5 min-w-0 flex-1">
+                <span id="cloud-sync-top-icon" class="w-7 h-7 rounded-full bg-red-100 text-red-600 flex items-center justify-center shrink-0 animate-pulse shadow-sm">
+                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" class="w-4 h-4">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126ZM12 15.75h.007v.008H12v-.008Z" />
+                    </svg>
+                </span>
+                <div class="min-w-0 flex-1">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                        <span id="cloud-sync-top-title" class="text-xs sm:text-sm font-extrabold tracking-tight">Cloud Sync Incomplete — Saved Locally Only</span>
+                        <span id="cloud-sync-top-count" class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-red-600 text-white">1 pending</span>
+                    </div>
+                    <p id="cloud-sync-top-detail" class="text-[11px] font-medium text-amber-900/90 truncate">Check internet connection. Will auto-sync when online or click Retry.</p>
+                </div>
+            </div>
+            <button id="cloud-sync-top-retry-btn" type="button"
+                class="px-3 py-1.5 rounded-lg text-xs font-extrabold bg-red-600 hover:bg-red-700 text-white shadow-sm border border-red-700 transition flex items-center gap-1.5 shrink-0 cursor-pointer">
+                <span>Retry Cloud Sync</span>
+            </button>
+        </div>
+    </div>
 
     <div class="flex flex-1 overflow-hidden">
 
@@ -5971,7 +6023,7 @@
                     <!-- ================================================= -->
 
 <script src="session_export.js?v=12.8.84"></script>
-<script src="app.js?v=12.8.87"></script>
+<script src="app.js?v=12.8.88"></script>
 <script src="excel_extraction.js"></script>    
 <!-- Global Datalist for Searchable Parent Rooms -->
 <datalist id="parent-rooms-list"></datalist>
