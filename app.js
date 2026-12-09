@@ -12142,6 +12142,7 @@ window.real_populate_qp_code_session_dropdown = function () {
         });
 
         if (anyChanged) {
+            validateQPDuplicates();
             qpCodeContainer.scrollTop = prevScrollTop;
             if (isInputFocused && document.body.contains(activeEl)) {
                 try {
@@ -12322,15 +12323,118 @@ window.real_populate_qp_code_session_dropdown = function () {
         }
     }
 
-    // 🛡️ [V95]: VALIDATE DUPLICATE QP CODES (Bright Yellow Highlight + Top Warning Card)
+    // 🛡️ [V95]: VALIDATE DUPLICATE QP CODES (Distinct Light Pastel Highlight per Duplicate Group + Top Warning Card)
+    const QP_DUPLICATE_PALETTES = [
+        {
+            name: 'yellow',
+            inputClasses: ['bg-yellow-100', 'border-yellow-400', 'ring-2', 'ring-yellow-400', 'text-yellow-900', 'font-semibold'],
+            rowClasses: ['bg-yellow-50/70', 'rounded-md'],
+            chipClasses: 'bg-yellow-100 text-yellow-900 border-yellow-400 hover:bg-yellow-200',
+            countClass: 'text-yellow-800',
+            dotClass: 'bg-yellow-500'
+        },
+        {
+            name: 'green',
+            inputClasses: ['bg-green-100', 'border-green-400', 'ring-2', 'ring-green-400', 'text-green-900', 'font-semibold'],
+            rowClasses: ['bg-green-50/70', 'rounded-md'],
+            chipClasses: 'bg-green-100 text-green-900 border-green-400 hover:bg-green-200',
+            countClass: 'text-green-800',
+            dotClass: 'bg-green-500'
+        },
+        {
+            name: 'blue',
+            inputClasses: ['bg-sky-100', 'border-sky-400', 'ring-2', 'ring-sky-400', 'text-sky-900', 'font-semibold'],
+            rowClasses: ['bg-sky-50/70', 'rounded-md'],
+            chipClasses: 'bg-sky-100 text-sky-900 border-sky-400 hover:bg-sky-200',
+            countClass: 'text-sky-800',
+            dotClass: 'bg-sky-500'
+        },
+        {
+            name: 'rose',
+            inputClasses: ['bg-rose-100', 'border-rose-400', 'ring-2', 'ring-rose-400', 'text-rose-900', 'font-semibold'],
+            rowClasses: ['bg-rose-50/70', 'rounded-md'],
+            chipClasses: 'bg-rose-100 text-rose-900 border-rose-400 hover:bg-rose-200',
+            countClass: 'text-rose-800',
+            dotClass: 'bg-rose-500'
+        },
+        {
+            name: 'purple',
+            inputClasses: ['bg-purple-100', 'border-purple-400', 'ring-2', 'ring-purple-400', 'text-purple-900', 'font-semibold'],
+            rowClasses: ['bg-purple-50/70', 'rounded-md'],
+            chipClasses: 'bg-purple-100 text-purple-900 border-purple-400 hover:bg-purple-200',
+            countClass: 'text-purple-800',
+            dotClass: 'bg-purple-500'
+        },
+        {
+            name: 'orange',
+            inputClasses: ['bg-orange-100', 'border-orange-400', 'ring-2', 'ring-orange-400', 'text-orange-900', 'font-semibold'],
+            rowClasses: ['bg-orange-50/70', 'rounded-md'],
+            chipClasses: 'bg-orange-100 text-orange-900 border-orange-400 hover:bg-orange-200',
+            countClass: 'text-orange-800',
+            dotClass: 'bg-orange-500'
+        },
+        {
+            name: 'teal',
+            inputClasses: ['bg-teal-100', 'border-teal-400', 'ring-2', 'ring-teal-400', 'text-teal-900', 'font-semibold'],
+            rowClasses: ['bg-teal-50/70', 'rounded-md'],
+            chipClasses: 'bg-teal-100 text-teal-900 border-teal-400 hover:bg-teal-200',
+            countClass: 'text-teal-800',
+            dotClass: 'bg-teal-500'
+        },
+        {
+            name: 'indigo',
+            inputClasses: ['bg-indigo-100', 'border-indigo-400', 'ring-2', 'ring-indigo-400', 'text-indigo-900', 'font-semibold'],
+            rowClasses: ['bg-indigo-50/70', 'rounded-md'],
+            chipClasses: 'bg-indigo-100 text-indigo-900 border-indigo-400 hover:bg-indigo-200',
+            countClass: 'text-indigo-800',
+            dotClass: 'bg-indigo-500'
+        },
+        {
+            name: 'lime',
+            inputClasses: ['bg-lime-100', 'border-lime-400', 'ring-2', 'ring-lime-400', 'text-lime-900', 'font-semibold'],
+            rowClasses: ['bg-lime-50/70', 'rounded-md'],
+            chipClasses: 'bg-lime-100 text-lime-900 border-lime-400 hover:bg-lime-200',
+            countClass: 'text-lime-800',
+            dotClass: 'bg-lime-500'
+        },
+        {
+            name: 'fuchsia',
+            inputClasses: ['bg-fuchsia-100', 'border-fuchsia-400', 'ring-2', 'ring-fuchsia-400', 'text-fuchsia-900', 'font-semibold'],
+            rowClasses: ['bg-fuchsia-50/70', 'rounded-md'],
+            chipClasses: 'bg-fuchsia-100 text-fuchsia-900 border-fuchsia-400 hover:bg-fuchsia-200',
+            countClass: 'text-fuchsia-800',
+            dotClass: 'bg-fuchsia-500'
+        }
+    ];
+    const ALL_QP_INPUT_HIGHLIGHT_CLASSES = Array.from(new Set([
+        'bg-yellow-300', 'ring-yellow-500',
+        ...QP_DUPLICATE_PALETTES.flatMap(p => p.inputClasses)
+    ]));
+    const ALL_QP_ROW_HIGHLIGHT_CLASSES = Array.from(new Set(
+        QP_DUPLICATE_PALETTES.flatMap(p => p.rowClasses)
+    ));
+
     function validateQPDuplicates() {
         const inputs = Array.from(document.querySelectorAll('#qp-code-container .qp-code-input'));
-        const codeMap = new Map(); 
-        
-        // Reset highlights
-        inputs.forEach(input => input.classList.remove('bg-yellow-300', 'ring-2', 'ring-yellow-500'));
-        
-        // Group by code
+        const codeMap = new Map();
+
+        // Reset highlights and restore base input/row lock styles cleanly
+        inputs.forEach(input => {
+            input.classList.remove(...ALL_QP_INPUT_HIGHLIGHT_CLASSES);
+            const locked = Boolean(input.disabled || (typeof isQPLocked !== 'undefined' && isQPLocked));
+            input.classList.add('border-gray-300');
+            input.classList.toggle('bg-gray-50', locked);
+            input.classList.toggle('text-gray-500', locked);
+            input.classList.toggle('bg-white', !locked);
+
+            const row = input.closest('.qp-code-row');
+            if (row) {
+                row.classList.remove(...ALL_QP_ROW_HIGHLIGHT_CLASSES);
+                row.classList.add('hover:bg-gray-50');
+            }
+        });
+
+        // Group by code in DOM order
         inputs.forEach(input => {
             const code = input.value.trim().toUpperCase();
             if (code.length > 0) {
@@ -12338,13 +12442,22 @@ window.real_populate_qp_code_session_dropdown = function () {
                 codeMap.get(code).push(input);
             }
         });
-        
+
         const duplicateEntries = [];
+        let paletteIdx = 0;
         codeMap.forEach((matchedInputs, code) => {
             if (matchedInputs.length > 1) {
-                duplicateEntries.push({ code, count: matchedInputs.length });
+                const palette = QP_DUPLICATE_PALETTES[paletteIdx % QP_DUPLICATE_PALETTES.length];
+                paletteIdx++;
+                duplicateEntries.push({ code, count: matchedInputs.length, palette });
                 matchedInputs.forEach(input => {
-                    input.classList.add('bg-yellow-300', 'ring-2', 'ring-yellow-500');
+                    input.classList.remove('bg-white', 'bg-gray-50', 'text-gray-500', 'border-gray-300');
+                    input.classList.add(...palette.inputClasses);
+                    const row = input.closest('.qp-code-row');
+                    if (row) {
+                        row.classList.remove('hover:bg-gray-50');
+                        row.classList.add(...palette.rowClasses);
+                    }
                 });
             }
         });
@@ -12361,11 +12474,31 @@ window.real_populate_qp_code_session_dropdown = function () {
                     countBadge.textContent = `${duplicateEntries.length} ${duplicateEntries.length === 1 ? 'duplicate code' : 'duplicate codes'}`;
                 }
                 if (codesListEl) {
-                    codesListEl.innerHTML = duplicateEntries.map(d => 
-                        `<span class="inline-flex items-center gap-1 font-mono font-bold bg-amber-200 text-amber-900 border border-amber-300 px-2 py-0.5 rounded text-[11px]">
+                    if (!codesListEl.dataset.dupJumpBound) {
+                        codesListEl.dataset.dupJumpBound = '1';
+                        codesListEl.addEventListener('click', (e) => {
+                            const chip = e.target.closest('button[data-dup-code]');
+                            if (!chip) return;
+                            const targetCode = (chip.dataset.dupCode || '').trim().toUpperCase();
+                            if (!targetCode) return;
+                            const matchInput = Array.from(document.querySelectorAll('#qp-code-container .qp-code-input'))
+                                .find(inp => inp.value.trim().toUpperCase() === targetCode);
+                            if (!matchInput) return;
+                            const targetRow = matchInput.closest('.qp-code-row') || matchInput;
+                            targetRow.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                            if (!matchInput.disabled) {
+                                setTimeout(() => {
+                                    try { matchInput.focus({ preventScroll: true }); } catch (_) {}
+                                }, 150);
+                            }
+                        });
+                    }
+                    codesListEl.innerHTML = duplicateEntries.map(d =>
+                        `<button type="button" data-dup-code="${escapeQPAttr(d.code)}" title="Scroll to ${escapeQPAttr(d.code)}" class="inline-flex items-center gap-1.5 font-mono font-bold border px-2 py-0.5 rounded text-[11px] transition-colors cursor-pointer ${d.palette.chipClasses}">
+                            <span class="w-2 h-2 rounded-full shrink-0 ${d.palette.dotClass}" aria-hidden="true"></span>
                             <span>${escapeQPAttr(d.code)}</span>
-                            <span class="text-[10px] font-normal text-amber-800">(${d.count}×)</span>
-                        </span>`
+                            <span class="text-[10px] font-normal ${d.palette.countClass}">(${d.count}×)</span>
+                        </button>`
                     ).join('');
                 }
             } else {
@@ -15743,6 +15876,7 @@ if (saveScribeBtn) {
                         inp.classList.toggle('text-gray-500', isQPLocked);
                         inp.classList.toggle('bg-white', !isQPLocked);
                     });
+                    validateQPDuplicates();
                     saveQpCodesButton.disabled = isQPLocked;
                     saveQpCodesButton.classList.toggle('opacity-50', isQPLocked);
                     saveQpCodesButton.classList.toggle('cursor-not-allowed', isQPLocked);
