@@ -18,6 +18,18 @@ service cloud.firestore {
              request.auth.token.email in data.allowedUsers;
     }
 
+    // 🛡️ INVIGILATION DATA GUARD: true when this write is part of a batch that ALSO removes the legacy combined
+    // slot copy (system_data/slots.examInvigilationSlots). That is the signature of the old overwrite-style
+    // conversion (it replaces every daily slot record with the legacy copy and can wipe attendance, volunteers
+    // and supervision recorded since). Current apps merge into the daily records first and remove the legacy
+    // copy in a separate write, so they are never affected.
+    function removesLegacySlotCopyInSameBatch(collegeId) {
+      let slotsPath = /databases/$(database)/documents/colleges/$(collegeId)/system_data/slots;
+      return exists(slotsPath)
+        && get(slotsPath).data.keys().hasAny(['examInvigilationSlots'])
+        && (!existsAfter(slotsPath) || !getAfter(slotsPath).data.keys().hasAny(['examInvigilationSlots']));
+    }
+
     function isCollegeStaff_ViaGet(collegeId) {
        let data = getCollegeData(collegeId);
        return data.keys().hasAny(['staffAccessList']) && 
@@ -81,11 +93,26 @@ service cloud.firestore {
          );
       }
 
+      // --- Daily invigilation slot records ---
+      // Same access as the catch-all below, plus the INVIGILATION DATA GUARD on creates/updates.
+      match /slots_daily/{dayId} {
+         allow read, delete: if request.auth != null && (
+             isSuperAdmin() || 
+             isCollegeAdmin_ViaGet(collegeId) || 
+             isCollegeStaff_ViaGet(collegeId)
+         );
+         allow create, update: if request.auth != null && (
+             isSuperAdmin() || 
+             isCollegeAdmin_ViaGet(collegeId) || 
+             isCollegeStaff_ViaGet(collegeId)
+         ) && !removesLegacySlotCopyInSameBatch(collegeId);
+      }
+
       // --- 3. CATCH-ALL RESTORATION (Legacy Support) ---
       // This allows access to ANY other sub-collection (like 'data' chunks) 
-      // just like your old rules did.
+      // just like your old rules did. (slots_daily has its own rule above.)
       match /{otherCollection}/{docId} {
-         allow read, write: if request.auth != null && (
+         allow read, write: if otherCollection != 'slots_daily' && request.auth != null && (
              isSuperAdmin() || 
              isCollegeAdmin_ViaGet(collegeId) || 
              isCollegeStaff_ViaGet(collegeId)

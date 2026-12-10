@@ -111,8 +111,21 @@
             const ref = doc(db, 'colleges', cid, 'slots_daily', sid);
             ops.push(b => b.set(ref, { data: JSON.stringify(merged), lastUpdated: serverTimestamp() }));
         });
-        ops.push(b => b.update(slotsRef, { examInvigilationSlots: deleteField() })); // last, after every shard
+        // The legacy copy is removed AFTER the shard batches, in a transaction, only if unchanged.
+        // (Never in the same batch as shard writes: firestore.rules rejects that.)
+        const after = async () => {
+            const runTransaction = fb.runTransaction ||
+                (await import('https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js')).runTransaction;
+            const cleared = await runTransaction(db, async tx => {
+                const cur = await tx.get(slotsRef);
+                if (!cur.exists() || cur.data().examInvigilationSlots !== raw) return false;
+                tx.update(slotsRef, { examInvigilationSlots: deleteField() });
+                return true;
+            });
+            console.log(cleared ? '   Old combined copy removed.' : '   Old combined copy changed meanwhile: kept; run again to merge it.');
+        };
         return {
+            after,
             summary: `Old combined slot copy found (${Object.keys(legacy).length} sessions over ${sids.length} days). ` +
                 `Will merge ${mergedSessions} into existing sessions, add ${newSessions} new, keep ${keptCloudOnly} shard-only sessions, then remove the old copy.`,
             ops
@@ -181,6 +194,7 @@
                 console.log(`${label}: ${p.summary}`);
                 if (apply && p.ops.length) {
                     await commitOps(fb, p.ops);
+                    if (p.after) await p.after();
                     console.log(`   ✅ ${label}: ${p.ops.length} write(s) done.`);
                 }
                 report[label] = { summary: p.summary, writes: p.ops.length, done: apply };

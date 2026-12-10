@@ -1941,6 +1941,25 @@ window.recalcInvigSlots = async function () {
         updateSyncStatus("Connecting...", "neutral");
         const { db, doc, onSnapshot, collection, getDocs, query, orderBy, where } = window.firebase;
 
+        // 🔁 [SCR5-COMPAT]: live scr5's main app saves slot changes into a legacy combined copy, and firestore.rules
+        // blocks scr5's overwrite-style conversion of it. Merge any pending copy into the daily records (people
+        // preserved) shortly after load. One read when there is nothing to do.
+        if (window.SCR5_COMPAT && window.LegacySlotMerge && window.firebase.runTransaction) {
+            setTimeout(async () => {
+                try {
+                    const fb = window.firebase;
+                    const snap = await fb.getDoc(fb.doc(fb.db, 'colleges', collegeId, 'system_data', 'slots'));
+                    const raw = snap.exists() ? snap.data().examInvigilationSlots : null;
+                    if (typeof raw === 'string' && raw !== '{}') {
+                        const r = await window.LegacySlotMerge.run(fb, collegeId, raw);
+                        console.log(`🔁 [SCR5-COMPAT] Merged legacy slot copy: ${r.merged} merged, ${r.added} added over ${r.days} day(s); legacy copy ${r.cleared ? 'removed' : 'kept for next time'}.`);
+                    }
+                } catch (e) {
+                    console.warn('🔁 [SCR5-COMPAT] Legacy slot merge postponed:', e);
+                }
+            }, 15000);
+        }
+
 
         // --- PASTE START ---
         const connectionTimeout = setTimeout(() => {
@@ -4852,9 +4871,12 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 const legacySlots = (cloudMetaSnap.exists() && cloudMetaSnap.data().examInvigilationSlots)
                     ? JSON.parse(cloudMetaSnap.data().examInvigilationSlots || '{}')
                     : {};
+                // 🛡️ People in the legacy copy (e.g. written by live scr5) are merged too, never dropped.
                 Object.keys(legacySlots).forEach(k => {
-                    if (!cloudSlots[k]) cloudSlots[k] = legacySlots[k];
+                    cloudSlots[k] = cloudSlots[k] ? mergeInvigilationSlotPeople(cloudSlots[k], legacySlots[k]) : legacySlots[k];
                 });
+                const legacyRaw = (cloudMetaSnap.exists() && typeof cloudMetaSnap.data().examInvigilationSlots === 'string')
+                    ? cloudMetaSnap.data().examInvigilationSlots : null;
 
                 const localSlots = JSON.parse(localRaw);
 
@@ -4962,10 +4984,7 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                     metaPayload.invigAdvanceUnavailability = JSON.stringify(localUnav);
                     writeMeta = true;
                 }
-                if (cloudMetaSnap.exists() && cloudMetaSnap.data().examInvigilationSlots !== undefined && _deleteField) {
-                    metaPayload.examInvigilationSlots = _deleteField();
-                    writeMeta = true;
-                }
+                // (The legacy slot copy is removed below, only if nobody changed it since it was merged.)
                 if (writeMeta) {
                     metaPayload.lastUpdated = window.firebase.serverTimestamp();
                     await cloudOpWithNetworkGuard(
@@ -4973,6 +4992,21 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                         'saving invigilation metadata',
                         20000
                     );
+                }
+                // 🛡️ Remove the merged legacy copy only if it is still exactly what was merged; a newer copy
+                // (another device wrote meanwhile) stays and is merged next time. Never in the shard batches:
+                // firestore.rules rejects shard writes batched with the legacy-copy removal.
+                if (legacyRaw !== null && _deleteField && window.firebase.runTransaction) {
+                    try {
+                        await window.firebase.runTransaction(db, async tx => {
+                            const cur = await tx.get(slotsMetaRef);
+                            if (cur.exists() && cur.data().examInvigilationSlots === legacyRaw) {
+                                tx.update(slotsMetaRef, { examInvigilationSlots: _deleteField() });
+                            }
+                        });
+                    } catch (legacyErr) {
+                        console.warn('Legacy slot copy kept (will be merged again next time):', legacyErr);
+                    }
                 }
                 console.log(`✅ app.js: Invigilation daily shards updated (${changedShardIds.length} shard(s)).`);
                 updateSyncStatus("Slots Updated", "success");

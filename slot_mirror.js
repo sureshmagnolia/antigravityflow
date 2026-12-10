@@ -167,3 +167,105 @@
 
     window.SlotMirror = { getShards, clear: clearMirror };
 })();
+
+// 🔁 [SCR5-COMPAT] LegacySlotMerge: folds the legacy combined slot copy (system_data/slots.examInvigilationSlots,
+// still written by live scr5's main app) into the daily shards WITHOUT losing anyone, in two steps:
+//   1. write merged shards (people from both sides kept; shard-only sessions kept), legacy field untouched;
+//   2. remove the legacy field in a transaction, ONLY if it still holds exactly the copy that was merged.
+// Shard writes never share a batch with the legacy-field removal: firestore.rules rejects that combination,
+// which is how live scr5's overwrite-style conversion is blocked server-side.
+(function () {
+    'use strict';
+    function mergePeople(targetSlot, cloudSlot) {
+        const out = { ...(targetSlot || {}) };
+        if (!cloudSlot || typeof cloudSlot !== 'object') return out;
+        out.assigned = [...new Set([...(out.assigned || []), ...(cloudSlot.assigned || [])])];
+        if (cloudSlot.assignmentMeta || out.assignmentMeta) {
+            out.assignmentMeta = { ...(cloudSlot.assignmentMeta || {}), ...(out.assignmentMeta || {}) };
+        }
+        const lUnav = Array.isArray(out.unavailable) ? out.unavailable : [];
+        const cUnav = Array.isArray(cloudSlot.unavailable) ? cloudSlot.unavailable : [];
+        const uniqueUnavEmails = [...new Set([
+            ...lUnav.map(u => typeof u === 'string' ? u : u?.email),
+            ...cUnav.map(u => typeof u === 'string' ? u : u?.email)
+        ].filter(Boolean))];
+        out.unavailable = uniqueUnavEmails.map(email => {
+            const cObj = cUnav.find(u => (typeof u === 'string' ? u : u?.email) === email);
+            const lObj = lUnav.find(u => (typeof u === 'string' ? u : u?.email) === email);
+            return (typeof cObj === 'object' && cObj) || (typeof lObj === 'object' && lObj) || cObj || lObj || email;
+        });
+        if ((out.attendance && out.attendance.length > 0) || (cloudSlot.attendance && cloudSlot.attendance.length > 0)) {
+            out.attendance = [...new Set([...(out.attendance || []), ...(cloudSlot.attendance || [])])];
+        }
+        out.exchangeRequests = [...new Set([...(out.exchangeRequests || []), ...(cloudSlot.exchangeRequests || [])])];
+        if (Array.isArray(out.replaced) || Array.isArray(cloudSlot.replaced)) {
+            const seenRep = new Set();
+            out.replaced = [...(cloudSlot.replaced || []), ...(out.replaced || [])].filter(item => {
+                const sig = JSON.stringify(item);
+                if (seenRep.has(sig)) return false;
+                seenRep.add(sig);
+                return true;
+            });
+        }
+        if (cloudSlot.supervision || out.supervision) {
+            out.supervision = { ...(cloudSlot.supervision || {}), ...(out.supervision || {}) };
+        }
+        if (cloudSlot.allocationLog && !out.allocationLog) out.allocationLog = cloudSlot.allocationLog;
+        if (cloudSlot.isAdminLocked && out.isAdminLocked === undefined) out.isAdminLocked = true;
+        return out;
+    }
+
+    function shardIdOf(key) {
+        try {
+            const parts = String(key).split(' | ')[0].trim().replace(/[-/]/g, '.').split('.');
+            if (parts.length < 3) return 'unknown';
+            return `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+        } catch (_) { return 'unknown'; }
+    }
+
+    // fb: { db, doc, getDoc, writeBatch, serverTimestamp, deleteField, runTransaction }
+    async function run(fb, cid, oldData, { dryRun = false, clearLegacyField = true } = {}) {
+        if (!oldData || oldData === '{}') return { merged: 0, added: 0, keptShardOnly: 0, days: 0, cleared: false };
+        const { db, doc, getDoc, writeBatch, serverTimestamp, deleteField, runTransaction } = fb;
+        const legacy = JSON.parse(oldData);
+        const byShard = {};
+        Object.keys(legacy).forEach(k => { const sid = shardIdOf(k); (byShard[sid] = byShard[sid] || {})[k] = legacy[k]; });
+        const sids = Object.keys(byShard);
+        const snaps = await Promise.all(sids.map(sid => getDoc(doc(db, 'colleges', cid, 'slots_daily', sid))));
+        const writes = [];
+        let merged = 0, added = 0, keptShardOnly = 0;
+        snaps.forEach((snap, idx) => {
+            const sid = sids[idx];
+            let cloud = {};
+            if (snap.exists()) {
+                const raw = (snap.data() || {}).data;
+                try { cloud = JSON.parse(raw || '{}'); } catch (e) { throw new Error(`Shard ${sid} is unreadable; not touching it`); }
+            }
+            const out = { ...cloud };
+            Object.keys(byShard[sid]).forEach(k => {
+                if (cloud[k]) { out[k] = mergePeople(byShard[sid][k], cloud[k]); merged++; }
+                else { out[k] = byShard[sid][k]; added++; }
+            });
+            keptShardOnly += Object.keys(cloud).filter(k => !byShard[sid][k]).length;
+            writes.push([doc(db, 'colleges', cid, 'slots_daily', sid), out]);
+        });
+        const result = { merged, added, keptShardOnly, days: sids.length, cleared: false };
+        if (dryRun) return result;
+        for (let i = 0; i < writes.length; i += 450) {
+            const batch = writeBatch(db);
+            writes.slice(i, i + 450).forEach(([ref, out]) => batch.set(ref, { data: JSON.stringify(out), lastUpdated: serverTimestamp() }));
+            await batch.commit();
+        }
+        if (!clearLegacyField) return result;
+        const slotsRef = doc(db, 'colleges', cid, 'system_data', 'slots');
+        result.cleared = await runTransaction(db, async tx => {
+            const cur = await tx.get(slotsRef);
+            if (!cur.exists() || cur.data().examInvigilationSlots !== oldData) return false; // newer copy: merged next time
+            tx.update(slotsRef, { examInvigilationSlots: deleteField() });
+            return true;
+        });
+        return result;
+    }
+
+    window.LegacySlotMerge = { run, mergePeople, shardIdOf };
+})();

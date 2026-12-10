@@ -13,15 +13,27 @@ window.SCR5_COMPAT = true;   // app.js and invigilation.js
 | # | Where | Why it exists | What AGF does while `SCR5_COMPAT` is on |
 |---|-------|---------------|------------------------------------------|
 | 1 | `app.js`: staff section of `syncDataToCloud` | Live `scr5` does not know `deletedStaffEmails` and treats the Cloud staff list as truth. Without this, a person re-added in `scr5` would be removed again by AGF's main-app staff save. | Anyone present in the Cloud staff list is kept and their deletion marker cleared, as AGF's Invigilation Portal already does. Deletion markers still stop this device's stale local copies from bringing deleted staff back. |
-| 2 | `invigilation.js`: `migrateOldSlotsData` | Live `scr5`'s main app still saves the whole slot map into the legacy `system_data/slots.examInvigilationSlots` field. Converting that field used to **overwrite** the daily shards, losing attendance or volunteering recorded after `scr5` took its copy. | Merges people (assigned, attendance, unavailability, exchanges, supervision) into the existing shards and never drops cloud-only sessions. Commits in batches of 450 or fewer, and clears the legacy field in the last batch. |
+| 2 | `slot_mirror.js` `LegacySlotMerge`, used by `invigilation.js` `migrateOldSlotsData`, the main app's slot save and its startup check | Live `scr5`'s main app still saves the whole slot map into the legacy `system_data/slots.examInvigilationSlots` field. Converting that field used to **overwrite** the daily shards, losing attendance or volunteering recorded after `scr5` took its copy. | Merges people (assigned, attendance, unavailability, exchanges, supervision) into the existing shards and never drops shard-only sessions. Writes the shards first; then removes the legacy copy in a transaction **only if it is unchanged** (a newer copy stays and is merged next time). The main app checks for a pending copy 15 s after load (1 read). |
 | 3 | `app.js`: `rememberSeatBuckets` / `sweepExpiredSeatBuckets` | Live `scr5` removes expired seating (full doc + index entry) but does not know about AGF's small seating buckets (`<docId>_b0..15`), so they would be left behind. | Each AGF device remembers the buckets it published and deletes them once the exam date has passed. Zero reads. |
-
 | 4 | `app.js`: staff section of `syncDataToCloud` | Live `scr5` deletes staff without adding a deletion marker, so an AGF device holding an older copy would upload the deleted person again. | The main app never adds staff itself, so a person found only in this device's copy (and not in a non-empty Cloud list) is not uploaded again. Skipped during a backup restore (`pendingDriveRestoreSync`) and while the Invigilation Portal on this device has unsynced staff changes. |
 | 5 | `invigilation.js`: `migrateOldSlotsData` wrapper | Overlapping listener events could start two merges; the first one clears the legacy field. | One merge at a time; a newer legacy copy that arrives mid-merge is queued and merged straight after. |
 
-Live `scr5` itself is **not** changed. Remaining risk: if only live `scr5`'s Invigilation Portal is open (no AGF admin
-portal) when live `scr5`'s main app saves slots, `scr5` still converts the legacy copy its own way (overwrite). That
-risk already exists with `scr5` alone.
+Live `scr5`'s code is **not** changed.
+
+## Invigilation data guard (`firestore.rules`)
+
+Live `scr5`'s Invigilation Portal converts the legacy copy by overwriting the daily records **in the same batch** that
+removes the legacy copy. `firestore.rules` now rejects any daily-record write batched with that removal
+(`removesLegacySlotCopyInSameBatch`), so the whole conversion fails and **nothing changes**: no invigilation data can be
+lost that way, whichever version or device tries it. AGF never writes that pattern, so it is unaffected.
+
+Effect on live `scr5` while the rule is on: slot changes saved by `scr5`'s main app reach the daily records when AGF
+merges them (AGF main app after load or on its own slot save, AGF Invigilation Portal as admin, or the console script),
+not by `scr5`'s own Invigilation Portal. Its conversion attempts simply fail and are logged in the browser console.
+
+Rules are **not** deployed by the hosting workflow. Publish them from the Firebase console (Firestore → Rules: paste
+`firestore.rules`, Publish) or with `firebase deploy --only firestore:rules`. Tested on the Firestore emulator with
+live `scr5`'s own conversion code (rejected, data unchanged) and AGF's merge (allowed, nothing lost).
 
 ## One-time data cleanup (console script)
 
@@ -29,7 +41,7 @@ risk already exists with `scr5` alone.
 sign in as the college admin, paste the file into the browser console: it prints a **dry run** (reads only). Then
 `await DualCompatCleanup.run({ apply: true })` to apply. It only touches the open college:
 
-- merges any legacy slot copy into the daily shards (people preserved), then removes the legacy copy;
+- merges any legacy slot copy into the daily shards (people preserved), then removes the legacy copy if unchanged;
 - deletes AGF seating buckets that are no longer current (full seating docs and the portal index are untouched);
 - removes deletion markers of staff who are back in the staff list (the staff list is untouched).
 
@@ -50,11 +62,11 @@ Do this only once **every** device runs the merged version (a release or two aft
 1. In `app.js` and `invigilation.js`, set `window.SCR5_COMPAT = false;`, deploy, and confirm nothing regresses.
 2. Delete the code inside each `SCR5-COMPAT` block (search for `SCR5-COMPAT`):
    - `app.js`: the `if (window.SCR5_COMPAT) { cloudStaff.forEach(... deletedSet.delete ...) }` block in the staff sync.
-   - `invigilation.js`: the `if (window.SCR5_COMPAT) { ... }` branch at the top of the shard-writing part of `migrateOldSlotsData`.
-     **Keep** that branch's people-preserving merge if you want to keep the safer behaviour: delete the old overwrite path below it instead.
+   - `app.js`: the startup legacy-slot check in `syncDataFromCloud`. Keep `LegacySlotMerge` and the merge in `migrateOldSlotsData` and the slot save: they are strictly safer.
    - `app.js`: `SEAT_BUCKET_REGISTRY_KEY`, `rememberSeatBuckets`, `sweepExpiredSeatBuckets` and their two call sites in `publishSeatingToPublic`. Merged code deletes buckets wherever it deletes seating docs, so these are no longer needed.
    - `app.js`: the `if (window.SCR5_COMPAT && cloudStaff.length > 0 ...)` block in the staff sync (stale local copies).
    - `invigilation.js`: the `invigSlotMigrationInFlight` wrapper may stay (harmless) or be folded back into `migrateOldSlotsData`.
    - `tools/scr5_dual_compat_cleanup.js` (run it once more first).
-3. Remove both `window.SCR5_COMPAT = ...` lines, and this file.
-4. Optional cleanup in browsers: `localStorage.removeItem('examSeatBucketRegistry')`.
+3. The `firestore.rules` guard can stay as a permanent safety net (it adds one document read to each daily-record write) or be removed.
+4. Remove both `window.SCR5_COMPAT = ...` lines, and this file.
+5. Optional cleanup in browsers: `localStorage.removeItem('examSeatBucketRegistry')`.
