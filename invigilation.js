@@ -1,3 +1,17 @@
+// 🔁 [DUAL-COMPAT]: live scr5 speaks AGF's newer data conventions so both can share one Firebase project
+// while AGF is tested. Remove every DUAL-COMPAT block once AGF is merged to scr5 (see SCR5_DUAL_COMPAT.md).
+// Returns the new deletedStaffEmails list, or null when nothing needs writing.
+window.dualCompatStaffTombstones = function(cloudData, writtenStaff, affectedEmail) {
+    const norm = e => String(e || '').trim().toLowerCase();
+    const existing = Array.isArray(cloudData && cloudData.deletedStaffEmails) ? cloudData.deletedStaffEmails : null;
+    const listed = new Set((writtenStaff || []).map(s => norm(s && s.email)).filter(Boolean));
+    const set = new Set((existing || []).map(norm).filter(e => e && !listed.has(e)));
+    const gone = norm(affectedEmail);
+    if (gone && !listed.has(gone)) set.add(gone);
+    if (!existing && set.size === 0) return null;
+    return Array.from(set);
+};
+
 import { getAuth, signInWithPopup, signInWithRedirect, getRedirectResult, GoogleAuthProvider, signOut, onAuthStateChanged  }
     from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
 import { getFirestore, doc, getDoc, setDoc, updateDoc, arrayUnion, arrayRemove, deleteField, collection, query, where, getDocs, orderBy, onSnapshot, serverTimestamp, limit, startAfter, endBefore, limitToLast, writeBatch }
@@ -2941,6 +2955,46 @@ window.syncSlotsToCloud = async function syncSlotsToCloud(affectedKey = null) {
     }
 }
 
+// 🔁 [DUAL-COMPAT]: same people-preserving merge AGF uses (invigMergePeopleIntoSlot).
+function dualCompatMergeSlot(targetSlot, cloudSlot) {
+    const out = { ...(targetSlot || {}) };
+    if (!cloudSlot || typeof cloudSlot !== 'object') return out;
+    out.assigned = [...new Set([...(out.assigned || []), ...(cloudSlot.assigned || [])])];
+    if (cloudSlot.assignmentMeta || out.assignmentMeta) {
+        out.assignmentMeta = { ...(cloudSlot.assignmentMeta || {}), ...(out.assignmentMeta || {}) };
+    }
+    const lUnav = Array.isArray(out.unavailable) ? out.unavailable : [];
+    const cUnav = Array.isArray(cloudSlot.unavailable) ? cloudSlot.unavailable : [];
+    const uniqueUnavEmails = [...new Set([
+        ...lUnav.map(u => typeof u === 'string' ? u : u?.email),
+        ...cUnav.map(u => typeof u === 'string' ? u : u?.email)
+    ].filter(Boolean))];
+    out.unavailable = uniqueUnavEmails.map(email => {
+        const cObj = cUnav.find(u => (typeof u === 'string' ? u : u?.email) === email);
+        const lObj = lUnav.find(u => (typeof u === 'string' ? u : u?.email) === email);
+        return (typeof cObj === 'object' && cObj) || (typeof lObj === 'object' && lObj) || cObj || lObj || email;
+    });
+    if ((out.attendance && out.attendance.length > 0) || (cloudSlot.attendance && cloudSlot.attendance.length > 0)) {
+        out.attendance = [...new Set([...(out.attendance || []), ...(cloudSlot.attendance || [])])];
+    }
+    out.exchangeRequests = [...new Set([...(out.exchangeRequests || []), ...(cloudSlot.exchangeRequests || [])])];
+    if (Array.isArray(out.replaced) || Array.isArray(cloudSlot.replaced)) {
+        const seenRep = new Set();
+        out.replaced = [...(cloudSlot.replaced || []), ...(out.replaced || [])].filter(item => {
+            const sig = JSON.stringify(item);
+            if (seenRep.has(sig)) return false;
+            seenRep.add(sig);
+            return true;
+        });
+    }
+    if (cloudSlot.supervision || out.supervision) {
+        out.supervision = { ...(cloudSlot.supervision || {}), ...(out.supervision || {}) };
+    }
+    if (cloudSlot.allocationLog && !out.allocationLog) out.allocationLog = cloudSlot.allocationLog;
+    if (cloudSlot.isAdminLocked && out.isAdminLocked === undefined) out.isAdminLocked = true;
+    return out;
+}
+
 async function migrateOldSlotsData(collegeId, oldData, fromMonthlyShards = false) {
     if (!oldData || oldData === '{}') return;
     console.log("🚀 Starting Slot Data Migration to Daily Shards...");
@@ -2964,24 +3018,50 @@ async function migrateOldSlotsData(collegeId, oldData, fromMonthlyShards = false
             shards[sid][k] = slots[k];
         });
 
-        const batch = writeBatch(db);
+        // 🔁 [DUAL-COMPAT]: Merge people into the existing daily shards instead of overwriting them, so
+        // attendance / volunteering / exchanges recorded after this legacy copy was taken (e.g. by AGF)
+        // are kept, and sessions that exist only in the shards are never dropped. Remove after AGF merge
+        // (keeping this merge is also fine: it is strictly safer than the old overwrite).
+        const existingByShard = {};
+        try {
+            const sids = Object.keys(shards);
+            const snaps = await Promise.all(sids.map(sid => getDoc(doc(db, "colleges", collegeId, "slots_daily", sid))));
+            snaps.forEach((snap, idx) => {
+                if (snap.exists()) {
+                    try { existingByShard[sids[idx]] = JSON.parse(snap.data().data || '{}'); } catch (_) {}
+                }
+            });
+        } catch (readErr) {
+            console.warn("🛑 Slot migration postponed: could not read current shards for a safe merge.", readErr);
+            return; // legacy field stays; migration retries later
+        }
+        const ops = [];
         Object.keys(shards).forEach(sid => {
+            const cloudShard = existingByShard[sid] || {};
+            const merged = { ...cloudShard };
+            Object.keys(shards[sid]).forEach(k => {
+                merged[k] = cloudShard[k] ? dualCompatMergeSlot(shards[sid][k], cloudShard[k]) : shards[sid][k];
+            });
             const shardRef = doc(db, "colleges", collegeId, "slots_daily", sid);
-            batch.set(shardRef, { data: JSON.stringify(shards[sid]), lastUpdated: serverTimestamp() });
+            ops.push(b => b.set(shardRef, { data: JSON.stringify(merged), lastUpdated: serverTimestamp() }));
         });
 
         if (fromMonthlyShards) {
             // Clean up old monthly shards
             const legacyShardsRef = collection(db, "colleges", collegeId, "slots_data");
             const legacySnap = await getDocs(legacyShardsRef);
-            legacySnap.forEach(s => batch.delete(s.ref));
+            legacySnap.forEach(s => ops.push(b => b.delete(s.ref)));
         } else {
-            // 🛡️ Remove the old bloated field after sharding
+            // 🛡️ Remove the old bloated field after sharding (last batch, after every shard is written)
             const oldRef = doc(db, "colleges", collegeId, "system_data", "slots");
-            batch.update(oldRef, { examInvigilationSlots: deleteField() });
+            ops.push(b => b.update(oldRef, { examInvigilationSlots: deleteField() }));
         }
 
-        await batch.commit();
+        for (let i = 0; i < ops.length; i += 450) {
+            const batch = writeBatch(db);
+            ops.slice(i, i + 450).forEach(fn => fn(batch));
+            await batch.commit();
+        }
         console.log("✅ Daily Slot Migration Complete. Legacy data cleared.");
     } catch (e) {
         console.error("❌ Slot Migration Failed:", e);
@@ -3005,9 +3085,12 @@ async function syncStaffToCloud(affectedEmail = null) { // FIX: Added parameter
             }
         });
 
-        await setDoc(ref, { 
-            examStaffData: JSON.stringify(mergedStaff) 
-        }, { merge: true });
+        // 🔁 [DUAL-COMPAT]: Keep AGF's staff deletion markers (deletedStaffEmails) correct, so AGF devices
+        // neither resurrect people deleted here nor drop people re-added here. Remove after AGF merge.
+        const staffPayload = { examStaffData: JSON.stringify(mergedStaff) };
+        const tomb = window.dualCompatStaffTombstones(cloudSnap.exists() ? cloudSnap.data() : {}, mergedStaff, affectedEmail);
+        if (tomb) staffPayload.deletedStaffEmails = tomb;
+        await setDoc(ref, staffPayload, { merge: true });
         
         updateSyncStatus("Synced", "success");
         if (typeof window.triggerReactiveDriveSync === 'function') window.triggerReactiveDriveSync();

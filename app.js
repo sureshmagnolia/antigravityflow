@@ -113,6 +113,31 @@ function openExamDB() {
 }
 window.openExamDB = openExamDB;
 
+// 🔁 [DUAL-COMPAT]: live scr5 speaks AGF's newer data conventions so both can share one Firebase project
+// while AGF is tested. Remove every DUAL-COMPAT block once AGF is merged to scr5 (see SCR5_DUAL_COMPAT.md).
+// 1) AGF also publishes small seating "buckets" (<docId>_b0.._b15) next to each full seating doc.
+//    Whenever scr5 removes or replaces a seating doc, remove its buckets too (deletes only, no reads).
+window.dualCompatDeleteSeatBuckets = async function(docId) {
+    if (!docId || !window.firebase) return;
+    const { db, doc, deleteDoc } = window.firebase;
+    const jobs = [];
+    for (let b = 0; b < 16; b++) jobs.push(deleteDoc(doc(db, 'public_seating', `${docId}_b${b}`)));
+    await Promise.allSettled(jobs);
+};
+// 2) AGF records staff deletions in system_data/staff.deletedStaffEmails. Keep that list correct:
+//    people scr5 writes into the staff list are not deleted; a person scr5 deletes is.
+//    Returns the new list, or null when nothing needs writing.
+window.dualCompatStaffTombstones = window.dualCompatStaffTombstones || function(cloudData, writtenStaff, affectedEmail) {
+    const norm = e => String(e || '').trim().toLowerCase();
+    const existing = Array.isArray(cloudData && cloudData.deletedStaffEmails) ? cloudData.deletedStaffEmails : null;
+    const listed = new Set((writtenStaff || []).map(s => norm(s && s.email)).filter(Boolean));
+    const set = new Set((existing || []).map(norm).filter(e => e && !listed.has(e)));
+    const gone = norm(affectedEmail);
+    if (gone && !listed.has(gone)) set.add(gone);
+    if (!existing && set.size === 0) return null;
+    return Array.from(set);
+};
+
 window.saveScribeAllotmentIDB = function(sessionKey, allotment) {
     return new Promise((resolve) => {
         openExamDB().then(db => {
@@ -797,6 +822,7 @@ async function autoCleanPastGhostData() {
                     // 1. Delete the heavy public seating chunk ONLY
                         if (sInfo.docId) {
                             await deleteDoc(doc(db, 'public_seating', sInfo.docId));
+                            await window.dualCompatDeleteSeatBuckets(sInfo.docId); // 🔁 [DUAL-COMPAT]
                         }
                     
 
@@ -2817,6 +2843,7 @@ window.cascadeDeleteSession = async function(sessionKey, skipIndexUpdate = false
             // C. Delete public seating
             const chunkId = `${cid}_${sessionId}`;
             await deleteDoc(doc(db, 'public_seating', chunkId)).catch(() => {});
+            await window.dualCompatDeleteSeatBuckets(chunkId); // 🔁 [DUAL-COMPAT]
             const indexRef = doc(db, 'public_seating', cid);
             const indexSnap = await getDoc(indexRef).catch(() => null);
             if (indexSnap && indexSnap.exists()) {
@@ -3055,6 +3082,10 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
             const existingSnap = await getDoc(indexRef);
             const existingData = existingSnap.exists() ? existingSnap.data() : {};
             const existingSessions = existingData.sessions || {};
+            // 🔁 [DUAL-COMPAT]: AGF published this session with buckets; this full doc replaces them.
+            if (existingSessions[sessionKey] && existingSessions[sessionKey].pubId) {
+                await window.dualCompatDeleteSeatBuckets(existingSessions[sessionKey].docId || docId);
+            }
             existingSessions[sessionKey] = { docId, lastUpdated: Date.now() }; // ⏰ Add modification stamp
 
             // REMOVE EXPIRED SEATING DATA
@@ -3072,6 +3103,7 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                         console.log(`🗑️ Removing expired seating session: ${sKey}`);
                         if (meta.docId) {
                             await deleteDoc(doc(db, 'public_seating', meta.docId)).catch(e => console.error(e));
+                            await window.dualCompatDeleteSeatBuckets(meta.docId); // 🔁 [DUAL-COMPAT]
                         }
                         delete existingSessions[sKey];
                     }
@@ -3194,6 +3226,20 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                     const cloudStaff = cloudSnap.exists() ? JSON.parse(cloudSnap.data().examStaffData || '[]') : [];
                     let mergedStaff = JSON.parse(localRaw);
 
+                    // 🔁 [DUAL-COMPAT]: this page never adds staff itself, so a local-only person whom the Cloud
+                    // marks as deleted (deletedStaffEmails, e.g. deleted in AGF) is a stale copy: drop it.
+                    {
+                        const _norm = e => String(e || '').trim().toLowerCase();
+                        const _cloudDeleted = new Set(((cloudSnap.exists() && cloudSnap.data().deletedStaffEmails) || []).map(_norm));
+                        const _cloudEmails = new Set(cloudStaff.map(cs => _norm(cs && cs.email)));
+                        if (_cloudDeleted.size) {
+                            mergedStaff = mergedStaff.filter(ls => {
+                                const em = _norm(ls && ls.email);
+                                return !(em && _cloudDeleted.has(em) && !_cloudEmails.has(em));
+                            });
+                        }
+                    }
+
                     // 🛡️ Union Merge: Trust local but don't lose cloud-only additions
                     cloudStaff.forEach(cs => {
                         if (!mergedStaff.find(ls => ls.email === cs.email)) {
@@ -3221,6 +3267,9 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                         examInvigilatorMapping: JSON.stringify(mergedMap),
                         lastUpdated: timestamp 
                     };
+                    // 🔁 [DUAL-COMPAT]: keep AGF's staff deletion markers in step with this list
+                    const tomb = window.dualCompatStaffTombstones(cloudSnap.exists() ? cloudSnap.data() : {}, mergedStaff, null);
+                    if (tomb) data.deletedStaffEmails = tomb;
                     await setDoc(doc(db, "colleges", cid, "system_data", "staff"), data, { merge: true });
                 }
             }
@@ -28123,6 +28172,13 @@ if (displayLoc) {
                 if (localStaff) staffDataPayload.examStaffData = localStaff;
                 if (localMap) staffDataPayload.examInvigilatorMapping = localMap;
                 staffDataPayload.lastUpdated = new Date().toISOString();
+                // 🔁 [DUAL-COMPAT]: people restored into the staff list are no longer deleted for AGF
+                try {
+                    const restoredEmails = [...new Set(JSON.parse(localStaff || '[]').map(st => String((st && st.email) || '').trim().toLowerCase()).filter(Boolean))];
+                    if (restoredEmails.length && window.firebase.arrayRemove) {
+                        staffDataPayload.deletedStaffEmails = window.firebase.arrayRemove(...restoredEmails);
+                    }
+                } catch (_) {}
                 if (Object.keys(staffDataPayload).length > 1) {
                     await setDoc(doc(db, "colleges", cid, "system_data", "staff"), staffDataPayload, { merge: true });
                 }
@@ -28211,7 +28267,7 @@ if (displayLoc) {
                                     Object.assign(slotsObj, finalShardData);
                                 }
 
-                                batch.set(shardRef, { data: JSON.stringify(finalShardData), lastUpdated: new Date() });
+                                batch.set(shardRef, { data: JSON.stringify(finalShardData), lastUpdated: (window.firebase.serverTimestamp ? window.firebase.serverTimestamp() : new Date()) }); // 🔁 [DUAL-COMPAT]: server clock for AGF's slot mirror
                             }
                             await batch.commit();
                         }
@@ -30452,6 +30508,15 @@ window.executeBulkDelete = async function() {
             const { db, doc, setDoc } = window.firebase;
             const indexRef = doc(db, 'public_seating', currentCollegeId);
             const newPublicSessions = {};
+            // 🔁 [DUAL-COMPAT]: this flush drops AGF's bucket stamps (pubId) from the index, so remove the
+            // buckets AGF published; the full docs written by this bulk run stay authoritative.
+            try {
+                const oldIndex = await window.firebase.getDoc(indexRef);
+                const oldSessions = (oldIndex.exists() && oldIndex.data().sessions) || {};
+                for (const meta of Object.values(oldSessions)) {
+                    if (meta && meta.pubId && meta.docId) await window.dualCompatDeleteSeatBuckets(meta.docId);
+                }
+            } catch (bucketErr) { console.warn('Seating bucket cleanup skipped:', bucketErr); }
             
             finalRegistry.forEach(sk => {
                 const docId = `${currentCollegeId}_${generateSessionId(sk)}`;
