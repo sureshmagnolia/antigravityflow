@@ -13589,6 +13589,8 @@ window.real_populate_qp_code_session_dropdown = function () {
             qpCodeStatus.textContent = '';
             const warnCard = document.getElementById('qp-duplicate-warning-card');
             if (warnCard) warnCard.classList.add('hidden');
+            const missCard = document.getElementById('qp-missing-warning-card');
+            if (missCard) missCard.classList.add('hidden');
             saveQpCodesButton.disabled = true;
         }
     });
@@ -13805,6 +13807,7 @@ window.real_populate_qp_code_session_dropdown = function () {
         if (uniquePairs.length === 0) {
             qpCodeContainer.innerHTML = '<p class="text-center text-gray-500">No courses found for this session.</p>';
             saveQpCodesButton.disabled = true;
+            validateQPMissing([], null);
             return;
         }
 
@@ -14062,7 +14065,97 @@ window.real_populate_qp_code_session_dropdown = function () {
         if (statusEl && statusEl.textContent.includes("WARNING")) {
             statusEl.textContent = ""; // Clear legacy warning from bottom status
         }
+        validateQPMissing(inputs, codeMap);
         return hasDuplicates;
+    }
+
+    // 🔴 [V12.8.93]: HIGHLIGHT MISSING QP CODES
+    // Once at least one course in the session has a QP code, any course still blank is
+    // flagged with a red dashed outline + left bar (deliberately unlike the solid pastel
+    // duplicate highlight) and listed in a separate red card with jump-to chips.
+    const QP_MISSING_INPUT_CLASSES = ['border-2', 'border-dashed', 'border-red-400', 'bg-red-50', 'placeholder-red-400'];
+    const QP_MISSING_ROW_CLASSES = ['border-l-4', 'border-l-red-400', 'bg-red-50/40'];
+    const QP_MISSING_CHIP_LIMIT = 12;
+
+    function validateQPMissing(inputs, codeMap) {
+        inputs = inputs || Array.from(document.querySelectorAll('#qp-code-container .qp-code-input'));
+        const filledCount = codeMap ? Array.from(codeMap.values()).reduce((n, arr) => n + arr.length, 0)
+                                    : inputs.filter(i => i.value.trim()).length;
+
+        // Reset previous missing styling
+        inputs.forEach(input => {
+            input.classList.remove(...QP_MISSING_INPUT_CLASSES);
+            if (input.dataset.qpMissing) {
+                delete input.dataset.qpMissing;
+                input.placeholder = 'QP Code';
+                input.removeAttribute('aria-invalid');
+            }
+            const row = input.closest('.qp-code-row');
+            if (row) row.classList.remove(...QP_MISSING_ROW_CLASSES);
+        });
+
+        // Only flag gaps once the session has at least one code entered
+        const missingInputs = filledCount > 0 ? inputs.filter(i => !i.value.trim()) : [];
+
+        missingInputs.forEach(input => {
+            input.classList.remove('border-gray-300', 'bg-white', 'bg-gray-50');
+            input.classList.add(...QP_MISSING_INPUT_CLASSES);
+            input.dataset.qpMissing = '1';
+            input.placeholder = 'Missing';
+            input.setAttribute('aria-invalid', 'true');
+            const row = input.closest('.qp-code-row');
+            if (row) row.classList.add(...QP_MISSING_ROW_CLASSES);
+        });
+
+        const card = document.getElementById('qp-missing-warning-card');
+        const badge = document.getElementById('qp-missing-count-badge');
+        const listEl = document.getElementById('qp-missing-list');
+        if (!card) return missingInputs.length;
+
+        if (missingInputs.length === 0) {
+            card.classList.add('hidden');
+            if (listEl) listEl.innerHTML = '';
+            return 0;
+        }
+
+        card.classList.remove('hidden');
+        if (badge) {
+            badge.textContent = `${missingInputs.length} of ${inputs.length} missing`;
+        }
+        if (listEl) {
+            if (!listEl.dataset.missingJumpBound) {
+                listEl.dataset.missingJumpBound = '1';
+                listEl.addEventListener('click', (e) => {
+                    const chip = e.target.closest('button[data-missing-key]');
+                    if (!chip) return;
+                    let target;
+                    if (chip.dataset.missingKey === '__next__') {
+                        target = document.querySelector('#qp-code-container .qp-code-input[data-qp-missing]');
+                    } else {
+                        target = Array.from(document.querySelectorAll('#qp-code-container .qp-code-input[data-qp-missing]'))
+                            .find(inp => inp.dataset.courseKey === chip.dataset.missingKey);
+                    }
+                    if (!target) return;
+                    (target.closest('.qp-code-row') || target).scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    if (!target.disabled) {
+                        setTimeout(() => { try { target.focus({ preventScroll: true }); } catch (_) {} }, 150);
+                    }
+                });
+            }
+            const shown = missingInputs.slice(0, QP_MISSING_CHIP_LIMIT);
+            const extra = missingInputs.length - shown.length;
+            listEl.innerHTML = shown.map(inp => {
+                const course = inp.dataset.course || '';
+                const label = course.length > 40 ? course.slice(0, 38) + '…' : course;
+                return `<button type="button" data-missing-key="${escapeQPAttr(inp.dataset.courseKey)}" title="${escapeQPAttr(course)}" class="inline-flex items-center gap-1.5 border border-dashed border-red-400 bg-white text-red-800 hover:bg-red-100 px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer max-w-full">
+                            <span class="w-2 h-2 rounded-full shrink-0 bg-red-500" aria-hidden="true"></span>
+                            <span class="truncate">${escapeQPHtml(label)}</span>
+                        </button>`;
+            }).join('') + (extra > 0
+                ? `<button type="button" data-missing-key="__next__" class="inline-flex items-center border border-red-300 bg-red-100 text-red-900 hover:bg-red-200 px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer">+${extra} more · jump to first</button>`
+                : '');
+        }
+        return missingInputs.length;
     }
 
     // ⚡ [V95]: Live validation + unsaved feedback + 5s debounced in-place sort
