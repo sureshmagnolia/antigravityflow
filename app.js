@@ -4774,6 +4774,23 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                         if (!em || deletedSet.has(em)) return;
                         if (!byEmail.has(em)) byEmail.set(em, ls);
                     });
+                    // 🔁 [SCR5-COMPAT]: scr5 deletes staff without adding a deletion marker. This page never adds
+                    // staff itself, so a person only in this device's copy (and not in a non-empty Cloud list) was
+                    // deleted elsewhere: do not upload them again. Restores and unsynced Invigilation Portal staff
+                    // edits on this device keep their people.
+                    if (window.SCR5_COMPAT && cloudStaff.length > 0 && localStorage.getItem('pendingDriveRestoreSync') !== 'true') {
+                        let invigStaffPending = false;
+                        try { invigStaffPending = !!(JSON.parse(localStorage.getItem(`invigPendingCloudSyncs_${cid}`) || 'null') || {}).staff; } catch (_) {}
+                        if (!invigStaffPending) {
+                            const cloudEmails = new Set(cloudStaff.map(cs => String(cs?.email || '').trim().toLowerCase()).filter(Boolean));
+                            for (const em of Array.from(byEmail.keys())) {
+                                if (!cloudEmails.has(em)) {
+                                    byEmail.delete(em);
+                                    console.log(`🧹 [SCR5-COMPAT] Not re-uploading staff removed elsewhere: ${em}`);
+                                }
+                            }
+                        }
+                    }
                     const mergedStaff = Array.from(byEmail.values());
                     if (mergedStaff.length > 0 || cloudSnap.exists()) {
                         localStorage.setItem('examStaffData', JSON.stringify(mergedStaff));

@@ -3601,8 +3601,27 @@ window.syncSlotsToCloud = async function syncSlotsToCloud(affectedKey = null, op
     }
 }
 
+// 🔁 [SCR5-COMPAT]: one merge at a time. A newer legacy copy that arrives mid-merge is queued and merged
+// right after (the running merge clears the legacy field, so it must not be skipped).
+let invigSlotMigrationInFlight = false;
+let invigSlotMigrationQueued = null;
 async function migrateOldSlotsData(collegeId, oldData, fromMonthlyShards = false) {
     if (!oldData || oldData === '{}') return;
+    if (invigSlotMigrationInFlight) {
+        invigSlotMigrationQueued = [collegeId, oldData, fromMonthlyShards];
+        return;
+    }
+    invigSlotMigrationInFlight = true;
+    try {
+        let args = [collegeId, oldData, fromMonthlyShards];
+        while (args) {
+            invigSlotMigrationQueued = null;
+            await migrateOldSlotsDataInner(...args);
+            args = invigSlotMigrationQueued;
+        }
+    } finally { invigSlotMigrationInFlight = false; }
+}
+async function migrateOldSlotsDataInner(collegeId, oldData, fromMonthlyShards) {
     console.log("🚀 Starting Slot Data Migration to Daily Shards...");
     try {
         const slots = JSON.parse(oldData);
