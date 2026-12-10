@@ -2,6 +2,9 @@ import { getAuth, signInWithPopup, signInWithRedirect, getRedirectResult, Google
     from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
 import { getFirestore, doc, getDoc, setDoc, updateDoc, arrayUnion, arrayRemove, deleteField, collection, query, where, getDocs, orderBy, documentId, onSnapshot, serverTimestamp, limit, startAfter, endBefore, limitToLast, writeBatch, getCountFromServer }
     from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
+// 🔁 [SCR5-COMPAT]: AGF keeps scr5-compatible behaviour while live scr5 shares the same Firebase data.
+// REMOVE AFTER AGF IS MERGED TO scr5 (see SCR5_COMPAT.md). Mirrors the flag in app.js.
+window.SCR5_COMPAT = true;
 // --- NEW IMPORTS FOR RECAPTCHA (Add this) ---
 import { initializeAppCheck, ReCaptchaV3Provider } 
     from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app-check.js";
@@ -3620,6 +3623,44 @@ async function migrateOldSlotsData(collegeId, oldData, fromMonthlyShards = false
             if (!shards[sid]) shards[sid] = {};
             shards[sid][k] = slots[k];
         });
+
+        // 🔁 [SCR5-COMPAT]: Live scr5's main app still saves the whole slot map into the legacy
+        // system_data/slots.examInvigilationSlots field. Converting it used to OVERWRITE the daily shards,
+        // which could drop attendance / volunteering recorded in the shards after scr5 took its copy.
+        // Merge people into the existing shards instead (same merge as a full sync); never drop
+        // cloud-only sessions. Also commit in ≤450-op batches, legacy-field cleanup in the last one.
+        if (window.SCR5_COMPAT) {
+            let existingByShard = {};
+            try {
+                const snap = await invigReadAllSlotShards();
+                snap.forEach(d => { try { existingByShard[d.id] = JSON.parse(d.data().data || '{}'); } catch (_) {} });
+            } catch (readErr) {
+                console.warn('🛑 Slot migration postponed: could not read current shards for a safe merge.', readErr);
+                return; // legacy field stays; migration retries on the next listener event
+            }
+            const ops = [];
+            Object.keys(shards).forEach(sid => {
+                const cloudShard = existingByShard[sid] || {};
+                const merged = { ...cloudShard };
+                Object.keys(shards[sid]).forEach(k => {
+                    merged[k] = cloudShard[k] ? invigMergePeopleIntoSlot(shards[sid][k], cloudShard[k]) : shards[sid][k];
+                });
+                ops.push(b => b.set(doc(db, "colleges", collegeId, "slots_daily", sid), { data: JSON.stringify(merged), lastUpdated: serverTimestamp() }));
+            });
+            if (fromMonthlyShards) {
+                const legacySnap = await getDocs(collection(db, "colleges", collegeId, "slots_data"));
+                legacySnap.forEach(ls => ops.push(b => b.delete(ls.ref)));
+            } else {
+                ops.push(b => b.update(doc(db, "colleges", collegeId, "system_data", "slots"), { examInvigilationSlots: deleteField() }));
+            }
+            for (let i = 0; i < ops.length; i += 450) {
+                const b = writeBatch(db);
+                ops.slice(i, i + 450).forEach(fn => fn(b));
+                await b.commit();
+            }
+            console.log("✅ Daily Slot Migration Complete (people-preserving merge). Legacy data cleared.");
+            return;
+        }
 
         const batch = writeBatch(db);
         Object.keys(shards).forEach(sid => {

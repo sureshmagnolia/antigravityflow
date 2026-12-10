@@ -113,6 +113,12 @@ function openExamDB() {
 }
 window.openExamDB = openExamDB;
 
+// 🔁 [SCR5-COMPAT]: While live scr5 (v12.8.92) and AGF share the same Firebase data, AGF keeps
+// scr5-compatible behaviour wherever the two versions write the same documents.
+// REMOVE AFTER AGF IS MERGED TO scr5: set to false, then delete every block tagged SCR5-COMPAT
+// (search "SCR5-COMPAT" in app.js and invigilation.js). See SCR5_COMPAT.md.
+window.SCR5_COMPAT = true;
+
 // ⚡ [COST]: Read every slots_daily shard via the delta-synced mirror (slot_mirror.js).
 // Returns a QuerySnapshot-like object (forEach / docs / size, doc.id, doc.data().data),
 // so existing callers are unchanged. Falls back to a plain full collection read.
@@ -151,6 +157,37 @@ window.deletePublicSeatingBuckets = async function (docId) {
     await Promise.allSettled(
         Array.from({ length: window.SEAT_BUCKETS }, (_, i) => deleteDoc(doc(db, 'public_seating', `${docId}_b${i}`)))
     );
+};
+// 🔁 [SCR5-COMPAT]: scr5 removes expired seating (full doc + index entry) but does not know about the
+// AGF buckets, so they would be left behind. Each AGF device remembers the buckets it published and
+// deletes them once their exam date has passed. Zero reads; deletes only. Remove with SCR5-COMPAT.
+const SEAT_BUCKET_REGISTRY_KEY = 'examSeatBucketRegistry';
+window.rememberSeatBuckets = function (docId, sessionKey) {
+    if (!window.SCR5_COMPAT) return;
+    try {
+        const reg = JSON.parse(localStorage.getItem(SEAT_BUCKET_REGISTRY_KEY) || '{}');
+        reg[docId] = String(sessionKey || '').split(' | ')[0].trim();
+        localStorage.setItem(SEAT_BUCKET_REGISTRY_KEY, JSON.stringify(reg));
+    } catch (_) {}
+};
+window.sweepExpiredSeatBuckets = async function () {
+    if (!window.SCR5_COMPAT || !navigator.onLine) return;
+    let reg;
+    try { reg = JSON.parse(localStorage.getItem(SEAT_BUCKET_REGISTRY_KEY) || '{}'); } catch (_) { return; }
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const expired = Object.keys(reg).filter(id => {
+        const [d, m, y] = String(reg[id] || '').replace(/-/g, '.').split('.');
+        const dt = new Date(y, m - 1, d);
+        return !isNaN(dt) && dt < today;
+    });
+    for (const id of expired) {
+        await window.deletePublicSeatingBuckets(id);
+        delete reg[id];
+    }
+    if (expired.length) {
+        try { localStorage.setItem(SEAT_BUCKET_REGISTRY_KEY, JSON.stringify(reg)); } catch (_) {}
+        console.log(`🧹 [SCR5-COMPAT] Removed seating buckets of ${expired.length} expired session(s).`);
+    }
 };
 window.seatingIndexMetaFor = function (sessionKey, docId) {
     const pub = window.latestSeatingPubs[sessionKey];
@@ -4447,6 +4484,8 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 20000
             );
             window.latestSeatingPubs[sessionKey] = { pubId, publishedAt };
+            window.rememberSeatBuckets(docId, sessionKey);                         // 🔁 [SCR5-COMPAT]
+            window.sweepExpiredSeatBuckets().catch(() => {});                     // 🔁 [SCR5-COMPAT]
 
             // Update index doc so student.html can discover this session
             if (skipIndexUpdate) {
@@ -4709,6 +4748,16 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                         try { return JSON.parse(localStorage.getItem('examDeletedStaff') || '[]'); } catch (_) { return []; }
                     })();
                     const deletedSet = new Set([...cloudDeleted, ...localDeleted].map(e => String(e || '').trim().toLowerCase()).filter(Boolean));
+                    // 🔁 [SCR5-COMPAT]: scr5 does not know deletedStaffEmails and treats the Cloud staff list as truth.
+                    // A person present in the Cloud list was (re)added by scr5 after the deletion, so keep them and
+                    // clear their tombstone, exactly as the AGF Invigilation Portal already does on its own saves.
+                    // Tombstones still stop this device's stale LOCAL copies from resurrecting deleted staff.
+                    if (window.SCR5_COMPAT) {
+                        cloudStaff.forEach(cs => {
+                            const em = String(cs?.email || '').trim().toLowerCase();
+                            if (em) deletedSet.delete(em);
+                        });
+                    }
                     try { localStorage.setItem('examDeletedStaff', JSON.stringify(Array.from(deletedSet))); } catch (_) {}
 
                     // Prefer authoritative Cloud staff records (preserves archived status, roles, email edits from Invigilation Portal)
