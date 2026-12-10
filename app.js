@@ -113,6 +113,50 @@ function openExamDB() {
 }
 window.openExamDB = openExamDB;
 
+// ⚡ [COST]: Read every slots_daily shard via the delta-synced mirror (slot_mirror.js).
+// Returns a QuerySnapshot-like object (forEach / docs / size, doc.id, doc.data().data),
+// so existing callers are unchanged. Falls back to a plain full collection read.
+window.readAllSlotShards = async function (cid, opts = {}) {
+    const fb = window.firebase;
+    if (window.SlotMirror && typeof window.SlotMirror.getShards === 'function') {
+        try {
+            const res = await window.SlotMirror.getShards(fb, cid, opts);
+            return res.snapshot;
+        } catch (e) {
+            console.warn('readAllSlotShards: mirror unavailable, using full read:', e);
+        }
+    }
+    return await fb.getDocs(fb.collection(fb.db, "colleges", cid, "slots_daily"));
+};
+
+// ⚡ [COST]: Student Portal seating buckets. Each publish also writes SEAT_BUCKETS small docs
+// `${docId}_b${n}` (same students, split by register-number hash) stamped with a publish id.
+// student.html reads one small bucket instead of the whole session, but ONLY when the bucket's
+// pubId + publishedAt match the index entry exactly; otherwise it reads the full doc as before.
+// Must match SEAT_BUCKETS / seatBucketOf in student.html.
+window.SEAT_BUCKETS = 16;
+window.seatBucketOf = function (reg) {
+    let h = 0x811c9dc5;
+    const str = String(reg || '');
+    for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h % window.SEAT_BUCKETS;
+};
+window.latestSeatingPubs = {}; // sessionKey -> { pubId, publishedAt } for index writers in this page session
+window.deletePublicSeatingBuckets = async function (docId) {
+    if (!docId || !window.firebase) return;
+    const { db, doc, deleteDoc } = window.firebase;
+    await Promise.allSettled(
+        Array.from({ length: window.SEAT_BUCKETS }, (_, i) => deleteDoc(doc(db, 'public_seating', `${docId}_b${i}`)))
+    );
+};
+window.seatingIndexMetaFor = function (sessionKey, docId) {
+    const pub = window.latestSeatingPubs[sessionKey];
+    return pub ? { docId, lastUpdated: pub.publishedAt, pubId: pub.pubId } : { docId, lastUpdated: Date.now() };
+};
+
 window.saveScribeAllotmentIDB = function(sessionKey, allotment) {
     return new Promise((resolve) => {
         openExamDB().then(db => {
@@ -797,6 +841,7 @@ async function autoCleanPastGhostData() {
                     // 1. Delete the heavy public seating chunk ONLY
                         if (sInfo.docId) {
                             await deleteDoc(doc(db, 'public_seating', sInfo.docId));
+                            if (sInfo.pubId) await window.deletePublicSeatingBuckets(sInfo.docId);
                         }
                     
 
@@ -2055,13 +2100,12 @@ window.recalcInvigSlots = async function () {
             if (snap.exists()) syncLocal(snap.data());
         };
 
-        window.fetchSlotsData = async () => {
-            const { collection, getDocs } = window.firebase;
+        window.fetchSlotsData = async (opts = {}) => {
             try {
                 const cid = collegeId || window.currentCollegeId || localStorage.getItem('my_college_id') || '';
                 if (!cid) return null;
-                const shardsRef = collection(db, "colleges", cid, "slots_daily");
-                const querySnap = await getDocs(shardsRef);
+                // ⚡ [COST]: Delta-synced shard mirror instead of re-reading every day of history
+                const querySnap = await window.readAllSlotShards(cid, opts);
                 let newSlots = {};
                 querySnap.forEach(shardDoc => {
                     const shardMap = JSON.parse(shardDoc.data().data || '{}');
@@ -3072,6 +3116,8 @@ window.cascadeDeleteSession = async function(sessionKey, skipIndexUpdate = false
             `removing Student Portal session (${sessionKey})`,
             20000
         );
+        await window.deletePublicSeatingBuckets(chunkId);
+        delete window.latestSeatingPubs[sessionKey];
 
         if (!skipIndexUpdate) {
             const indexRef = doc(db, 'public_seating', cid);
@@ -4207,16 +4253,14 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         meta: { 
                 studentCount: students.length,
                 sessionHash: sHash, // Tier 2 Session Hash
-                normalCount: students.filter(s => {
-                    const scribeListRaw = JSON.parse(localStorage.getItem('examScribeList') || '[]');
-                    const scribeRegNos = new Set(scribeListRaw.map(x => x.regNo));
-                    return !scribeRegNos.has(getRegNo(s));
-                }).length,
-                scribeCount: students.filter(s => {
-                    const scribeListRaw = JSON.parse(localStorage.getItem('examScribeList') || '[]');
-                    const scribeRegNos = new Set(scribeListRaw.map(x => x.regNo));
-                    return scribeRegNos.has(getRegNo(s));
-                }).length,
+                // ⚡ [PERF]: Parse the scribe list once instead of twice per student
+                ...(() => {
+                    let scribeRegNos;
+                    try { scribeRegNos = new Set(JSON.parse(localStorage.getItem('examScribeList') || '[]').map(x => x.regNo)); }
+                    catch (_) { scribeRegNos = new Set(); }
+                    const scribeCount = students.filter(s => scribeRegNos.has(getRegNo(s))).length;
+                    return { normalCount: students.length - scribeCount, scribeCount };
+                })(),
                 lastUpdated: new Date().toISOString(),
                 examTimestamp: new Date(cleanDate.split('.').reverse().join('-')).getTime()
             }
@@ -4241,47 +4285,81 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 20000
             );
             
-    // --- 🛡️ [GHOST CHUNK GUARD]: Clean up any existing chunks before writing new ones ---
+    // --- 🛡️ [GHOST CHUNK GUARD]: Find existing chunks so stale ones can be removed ---
         const oldStudentSnap = await cloudOpWithNetworkGuard(
             getDoc(doc(db, 'colleges', cid, 'session_students', sessionId)),
             `checking previous student records (${sessionKey})`,
             20000
         );
-        if (oldStudentSnap.exists() && oldStudentSnap.data().isChunked) {
-            const oldTotal = oldStudentSnap.data().totalChunks;
-            for (let i = 0; i < oldTotal; i++) {
-                await cloudOpWithNetworkGuard(
-                    deleteDoc(doc(db, 'colleges', cid, 'session_students', `${sessionId}_chunk_${i}`)),
-                    `cleaning old batch ${i + 1}/${oldTotal} (${sessionKey})`,
-                    20000
-                );
-            }
-        }
+        const oldTotal = (oldStudentSnap.exists() && oldStudentSnap.data().isChunked)
+            ? (Number(oldStudentSnap.data().totalChunks) || 0) : 0;
 
         // --- PLAN A: Primary Student Record (Chunked to handle 800+ students) ---
+        // 🛡️ [BYTE-SAFE CHUNKING]: Firestore's 1 MiB limit is in UTF-8 bytes, not characters.
+        // Malayalam / non-ASCII names are up to 3 bytes per character, so size by bytes.
+        // ⚡ [COST/ATOMIC]: Old-chunk cleanup + new chunks + manifest go out in batched commits
+        // instead of one round-trip per document; the manifest is written last.
             const jsonPayload = JSON.stringify(sessionStudentsDoc);
-            const chunkSize = 1024 * 1024; // 1MB
-            if (jsonPayload.length > chunkSize) {
-                const totalChunks = Math.ceil(jsonPayload.length / chunkSize);
-                for (let i = 0; i < totalChunks; i++) {
-                    options.reportStep?.(`Uploading student batch ${i + 1}/${totalChunks} (${sessionKey})...`, 40 + Math.round(((i + 1) / totalChunks) * 40));
-                    const chunk = jsonPayload.slice(i * chunkSize, (i + 1) * chunkSize);
-                    await cloudOpWithNetworkGuard(
-                        setDoc(doc(db, 'colleges', cid, 'session_students', `${sessionId}_chunk_${i}`), { payload: chunk }),
-                        `uploading student batch ${i + 1}/${totalChunks} (${sessionKey})`,
-                        25000
-                    );
+            const enc = new TextEncoder();
+            const MAX_DOC_BYTES = 900 * 1024; // headroom under Firestore's 1,048,576-byte document limit
+            const splitByBytes = (str, maxBytes) => {
+                const out = [];
+                let start = 0;
+                while (start < str.length) {
+                    let end = Math.min(str.length, start + maxBytes); // ≥1 byte per UTF-16 unit
+                    while (end > start && enc.encode(str.slice(start, end)).length > maxBytes) {
+                        end = start + Math.floor((end - start) * 0.9);
+                    }
+                    // never split a surrogate pair
+                    const code = str.charCodeAt(end - 1);
+                    if (end < str.length && code >= 0xD800 && code <= 0xDBFF) end -= 1;
+                    if (end <= start) end = start + 1;
+                    out.push(str.slice(start, end));
+                    start = end;
                 }
-                // Write a meta doc to tell the loader how many chunks to expect
+                return out;
+            };
+            const { writeBatch: _wb } = window.firebase;
+            const payloadBytes = enc.encode(jsonPayload).length;
+            const ops = []; // { ref, data | null(delete), bytes }
+            let totalChunks = 0;
+            if (payloadBytes > MAX_DOC_BYTES) {
+                const chunks = splitByBytes(jsonPayload, MAX_DOC_BYTES);
+                totalChunks = chunks.length;
+                chunks.forEach((chunk, i) => ops.push({
+                    ref: doc(db, 'colleges', cid, 'session_students', `${sessionId}_chunk_${i}`),
+                    data: { payload: chunk }, bytes: enc.encode(chunk).length
+                }));
+            }
+            // Remove stale chunks that will not be overwritten
+            for (let i = totalChunks; i < oldTotal; i++) {
+                ops.push({ ref: doc(db, 'colleges', cid, 'session_students', `${sessionId}_chunk_${i}`), data: null, bytes: 0 });
+            }
+            // Manifest / inline record last
+            ops.push(totalChunks > 0
+                ? { ref: doc(db, 'colleges', cid, 'session_students', sessionId), data: { isChunked: true, totalChunks }, bytes: 64 }
+                : { ref: doc(db, 'colleges', cid, 'session_students', sessionId), data: sessionStudentsDoc, bytes: payloadBytes });
+
+            // Group into commits under Firestore's ~10 MiB request / 500 op limits
+            const BATCH_BYTES = 8 * 1024 * 1024;
+            const groups = [];
+            let cur = [], curBytes = 0;
+            ops.forEach(op => {
+                if (cur.length && (curBytes + op.bytes > BATCH_BYTES || cur.length >= 450)) { groups.push(cur); cur = []; curBytes = 0; }
+                cur.push(op); curBytes += op.bytes;
+            });
+            if (cur.length) groups.push(cur);
+            for (let g = 0; g < groups.length; g++) {
+                if (totalChunks > 0) {
+                    options.reportStep?.(`Uploading student batch ${g + 1}/${groups.length} (${sessionKey})...`, 40 + Math.round(((g + 1) / groups.length) * 40));
+                }
+                const batch = _wb(db);
+                groups[g].forEach(op => op.data === null ? batch.delete(op.ref) : batch.set(op.ref, op.data));
                 await cloudOpWithNetworkGuard(
-                    setDoc(doc(db, 'colleges', cid, 'session_students', sessionId), { isChunked: true, totalChunks }),
-                    `saving student manifest (${sessionKey})`,
-                    20000
-                );
-            } else {
-                await cloudOpWithNetworkGuard(
-                    setDoc(doc(db, 'colleges', cid, 'session_students', sessionId), sessionStudentsDoc),
-                    `saving session students (${sessionKey})`,
+                    batch.commit(),
+                    totalChunks > 0
+                        ? `uploading student batch ${g + 1}/${groups.length} (${sessionKey})`
+                        : `saving session students (${sessionKey})`,
                     25000
                 );
             }
@@ -4346,15 +4424,29 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
 
             const docId = `${cid}_${generateSessionId(sessionKey)}`;
 
-            // Write session seating doc to public_seating (Network-Guarded)
+            // ⚡ [COST]: Full doc (unchanged, used as fallback) + small register-number buckets, one atomic batch
+            const publishedAt = Date.now();
+            const pubId = `${publishedAt.toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+            const bucketMaps = Array.from({ length: window.SEAT_BUCKETS }, () => ({}));
+            Object.keys(studentMap).forEach(reg => { bucketMaps[window.seatBucketOf(reg)][reg] = studentMap[reg]; });
+            const pubBatch = window.firebase.writeBatch(db);
+            pubBatch.set(doc(db, 'public_seating', docId), {
+                collegeId: cid, // 🛡️ CRITICAL: Required for Firestore Rules (Team Access)
+                students: studentMap
+            });
+            bucketMaps.forEach((bm, i) => {
+                pubBatch.set(doc(db, 'public_seating', `${docId}_b${i}`), {
+                    collegeId: cid, pubId, publishedAt, students: bm
+                });
+            });
+
+            // Write session seating docs to public_seating (Network-Guarded)
             await cloudOpWithNetworkGuard(
-                setDoc(doc(db, 'public_seating', docId), { 
-                    collegeId: cid, // 🛡️ CRITICAL: Required for Firestore Rules (Team Access)
-                    students: studentMap 
-                }),
+                pubBatch.commit(),
                 `publishing seating portal (${sessionKey})`,
                 20000
             );
+            window.latestSeatingPubs[sessionKey] = { pubId, publishedAt };
 
             // Update index doc so student.html can discover this session
             if (skipIndexUpdate) {
@@ -4369,7 +4461,7 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
             );
             const existingData = existingSnap.exists() ? existingSnap.data() : {};
             const existingSessions = existingData.sessions || {};
-            existingSessions[sessionKey] = { docId, lastUpdated: Date.now() }; // ⏰ Add modification stamp
+            existingSessions[sessionKey] = { docId, lastUpdated: publishedAt, pubId }; // ⏰ Modification stamp (= bucket publishedAt)
 
             // REMOVE EXPIRED SEATING DATA
             const { deleteDoc } = window.firebase;
@@ -4386,6 +4478,7 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                         console.log(`🗑️ Removing expired seating session: ${sKey}`);
                         if (meta.docId) {
                             await deleteDoc(doc(db, 'public_seating', meta.docId)).catch(e => console.error(e));
+                            if (meta.pubId) await window.deletePublicSeatingBuckets(meta.docId);
                         }
                         delete existingSessions[sKey];
                     }
@@ -4671,11 +4764,10 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 if (!localRaw) return { ok: true, skipped: true };
 
                 const { getDoc: _getDoc, getDocs: _getDocs, collection: _collection, writeBatch: _writeBatch, deleteField: _deleteField } = window.firebase;
-                const shardsColRef = _collection(db, "colleges", cid, "slots_daily");
                 const slotsMetaRef = doc(db, "colleges", cid, "system_data", "slots");
 
                 const [shardsSnap, cloudMetaSnap] = await cloudOpWithNetworkGuard(
-                    Promise.all([_getDocs(shardsColRef), _getDoc(slotsMetaRef)]),
+                    Promise.all([window.readAllSlotShards(cid), _getDoc(slotsMetaRef)]),
                     'checking cloud invigilation slots',
                     25000
                 );
@@ -29522,7 +29614,7 @@ if (displayLoc) {
                 await window.ensureAllHistoricalSessionsLoaded();
             }
             if (isFirebaseCloudUser() && navigator.onLine && typeof window.fetchSlotsData === 'function') {
-                await window.fetchSlotsData();
+                await window.fetchSlotsData({ force: true }); // backup export: full authoritative read
             }
             const backup = {};
             // Gather all data defined in your ALL_DATA_KEYS constant
@@ -29983,7 +30075,7 @@ if (displayLoc) {
                             });
 
                             const existingCloudSnap = await cloudOpWithNetworkGuard(
-                                getDocs(collection(db, "colleges", cid, "slots_daily")),
+                                window.readAllSlotShards(cid, { force: true }), // restore: always full authoritative read
                                 'reading cloud daily slot shards for restore merge',
                                 25000
                             );
@@ -30118,7 +30210,7 @@ if (displayLoc) {
                                         sScribe = await window.getScribeAllotmentIDB(skey).catch(() => null);
                                     }
                                     await publishSeatingToPublic(skey, sAllot, sScribe || {}, true);
-                                    publicIndexSessions[skey] = { docId: `${cid}_${generateSessionId(skey)}`, lastUpdated: Date.now() };
+                                    publicIndexSessions[skey] = window.seatingIndexMetaFor(skey, `${cid}_${generateSessionId(skey)}`);
                                 }
                             } catch (_) {}
                         }
@@ -32410,6 +32502,7 @@ window.executeBulkDelete = async function() {
                                     shouldDelete = true;
                                     if (meta && meta.docId) {
                                         await deleteDoc(doc(db, 'public_seating', meta.docId)).catch(() => {});
+                                        if (meta.pubId) await window.deletePublicSeatingBuckets(meta.docId);
                                     }
                                 }
                             } catch (_) {}
@@ -32419,7 +32512,14 @@ window.executeBulkDelete = async function() {
 
                     updatedSessions.forEach(sk => {
                         if (existingSessions[sk]) {
-                            existingSessions[sk].lastUpdated = Date.now();
+                            const pub = window.latestSeatingPubs[sk];
+                            if (pub) {
+                                existingSessions[sk].lastUpdated = pub.publishedAt;
+                                existingSessions[sk].pubId = pub.pubId;
+                            } else {
+                                existingSessions[sk].lastUpdated = Date.now();
+                                delete existingSessions[sk].pubId; // no fresh buckets → portal uses full doc
+                            }
                         }
                     });
 

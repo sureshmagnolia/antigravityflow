@@ -53,6 +53,17 @@
         let activeIntervals = [];
         const CACHE_KEY_INDEX = "seating_index_cache";
         const CACHE_KEY_SESSIONS = "seating_sessions_data";
+        // Must match window.SEAT_BUCKETS / window.seatBucketOf in app.js
+        const SEAT_BUCKETS = 16;
+        function seatBucketOf(reg) {
+            let h = 0x811c9dc5;
+            const str = String(reg || '');
+            for (let i = 0; i < str.length; i++) {
+                h ^= str.charCodeAt(i);
+                h = Math.imul(h, 0x01000193) >>> 0;
+            }
+            return h % SEAT_BUCKETS;
+        }
 
         // ⚡ Preload cached index if available so gate display is instant on revisits
         try {
@@ -303,7 +314,17 @@
                 studentRecord = lsCache.data;
             } else {
                 try {
-                    const sSnap = await getDoc(doc(db, 'public_seating', docId));
+                    // ⚡ [COST]: Read this student's small seating bucket when it provably matches the
+                    // index entry (same pubId + publishedAt); otherwise fall back to the full session doc.
+                    let sSnap = null;
+                    if (sInfo.pubId) {
+                        try {
+                            const bSnap = await getDoc(doc(db, 'public_seating', `${docId}_b${seatBucketOf(regNo)}`));
+                            const b = bSnap.exists() ? bSnap.data() : null;
+                            if (b && b.pubId === sInfo.pubId && b.publishedAt === sInfo.lastUpdated && b.students) sSnap = bSnap;
+                        } catch (_) { sSnap = null; }
+                    }
+                    if (!sSnap) sSnap = await getDoc(doc(db, 'public_seating', docId));
                     if (sSnap.exists()) {
                         const fullDoc = sSnap.data();
                         const allStudents = (fullDoc && fullDoc.students) ? fullDoc.students : {};

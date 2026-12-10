@@ -1,6 +1,6 @@
 import { getAuth, signInWithPopup, signInWithRedirect, getRedirectResult, GoogleAuthProvider, signOut, onAuthStateChanged  }
     from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
-import { getFirestore, doc, getDoc, setDoc, updateDoc, arrayUnion, arrayRemove, deleteField, collection, query, where, getDocs, orderBy, documentId, onSnapshot, serverTimestamp, limit, startAfter, endBefore, limitToLast, writeBatch }
+import { getFirestore, doc, getDoc, setDoc, updateDoc, arrayUnion, arrayRemove, deleteField, collection, query, where, getDocs, orderBy, documentId, onSnapshot, serverTimestamp, limit, startAfter, endBefore, limitToLast, writeBatch, getCountFromServer }
     from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
 // --- NEW IMPORTS FOR RECAPTCHA (Add this) ---
 import { initializeAppCheck, ReCaptchaV3Provider } 
@@ -908,6 +908,20 @@ window.ensureAllHistoricalSlotsLoaded = async function() {
         return false;
     }
 };
+
+// ⚡ [COST]: All slots_daily shards via the delta-synced mirror; same snapshot shape as getDocs().
+async function invigReadAllSlotShards(opts = {}) {
+    const cid = currentCollegeId;
+    if (window.SlotMirror && typeof window.SlotMirror.getShards === 'function') {
+        try {
+            const res = await window.SlotMirror.getShards({ db, collection, getDocs, query, where, getCountFromServer }, cid, opts);
+            return res.snapshot;
+        } catch (e) {
+            console.warn('invigReadAllSlotShards: mirror unavailable, using full read:', e);
+        }
+    }
+    return await getDocs(collection(db, "colleges", cid, "slots_daily"));
+}
 
 function setupLiveSync(collegeId, mode) {
     console.log(`📡 Setting up Economic Live Sync in ${mode} mode for ${collegeId}`);
@@ -3466,8 +3480,8 @@ window.syncSlotsToCloud = async function syncSlotsToCloud(affectedKey = null, op
             await invigCloudOp(batch.commit(), `saving slot (${affectedKey})`, 20000);
         } else {
             // --- FULL SYNC OR BATCH UPDATE (Network-Guarded + People Preservation) ---
-            const shardsColRef = collection(db, "colleges", currentCollegeId, "slots_daily");
-            const existingShardsSnap = await invigCloudOp(getDocs(shardsColRef), 'reading daily slot shards', 25000);
+            // ⚡ [COST]: Delta-synced shard mirror (slot_mirror.js) instead of reading every day of history
+            const existingShardsSnap = await invigCloudOp(invigReadAllSlotShards(), 'reading daily slot shards', 25000);
             const existingShardIds = new Set();
             existingShardsSnap.forEach(s => existingShardIds.add(s.id));
 
@@ -4343,8 +4357,7 @@ window.calculateSlotsFromSchedule = async function () {
         
         // 1. Fetch ALL shards from the subcollection
         const { db, collection, getDocs, doc, getDoc } = window.firebase;
-        const shardsRef = collection(db, "colleges", currentCollegeId, "slots_daily");
-        const shardsSnap = await getDocs(shardsRef);
+        const shardsSnap = await invigReadAllSlotShards();
 
         let cloudSlots = {};
         shardsSnap.forEach(shardDoc => {
@@ -7205,11 +7218,16 @@ async function logActivity(action, details) {
         const logsColRef = collection(db, "colleges", currentCollegeId, "logs");
         
         // Write a new document (Infinite scaling, no 1MB limit)
+        // ⚡ [COST]: `expireAt` lets a Firestore TTL policy (collection group "logs", field
+        // "expireAt", enabled in the Firebase console) remove logs after ~18 months, which still
+        // covers the current and previous academic year for Emergency Log Recovery.
+        // Without the TTL policy enabled the field is inert and nothing is deleted.
         await setDoc(doc(logsColRef), {
             t: timestamp,
             u: userEmail,
             a: action,
-            d: details
+            d: details,
+            expireAt: new Date(Date.now() + 548 * 24 * 60 * 60 * 1000)
         });
 
     } catch (e) {
@@ -7386,6 +7404,7 @@ window.downloadFullActivityLogs = async function(btnElement) {
         snapshot.forEach(doc => {
             const data = doc.data();
             if (data.t) data.readable_time = new Date(data.t).toLocaleString();
+            delete data.expireAt; // internal TTL field, keep exports unchanged
             allLogs.push(data);
         });
 
@@ -12726,8 +12745,19 @@ window.initLivePresence = function(myEmail, myName, isAdmin) {
     const myRef = doc(db, "colleges", currentCollegeId, "live_presence", myEmail);
     const platform = window.innerWidth < 768 ? "Mobile" : "Desktop";
     
+    // ⚡ [COST]: Presence writes are debounced so quick app switches on phones do not
+    // write twice each time. Admin view rules are unchanged: 'online' shows for 6 min
+    // after the last write, so a repeat 'online' within 5 min carries no new information.
+    const PRESENCE_IDLE_DELAY_MS = 30 * 1000;
+    const PRESENCE_ONLINE_REFRESH_MS = 5 * 60 * 1000;
+    let lastPresenceStatus = null;
+    let lastPresenceWriteAt = 0;
+    let pendingIdleTimer = null;
+
     const sendHeartbeat = (statusOverride) => {
         const status = statusOverride || 'online';
+        lastPresenceStatus = status;
+        lastPresenceWriteAt = Date.now();
         setDoc(myRef, {
             name: myName,
             email: myEmail,
@@ -12741,11 +12771,22 @@ window.initLivePresence = function(myEmail, myName, isAdmin) {
     sendHeartbeat('online');
     // Removed setInterval to prevent endless background Firestore writes
 
-    window.addEventListener('beforeunload', () => sendHeartbeat('offline'));
+    window.addEventListener('beforeunload', () => {
+        if (pendingIdleTimer) { clearTimeout(pendingIdleTimer); pendingIdleTimer = null; }
+        sendHeartbeat('offline');
+    });
     document.addEventListener('visibilitychange', () => {
-
-        if (document.visibilityState === 'hidden') sendHeartbeat('idle');
-        else sendHeartbeat('online');
+        if (document.visibilityState === 'hidden') {
+            if (pendingIdleTimer) return;
+            pendingIdleTimer = setTimeout(() => {
+                pendingIdleTimer = null;
+                if (document.visibilityState === 'hidden') sendHeartbeat('idle');
+            }, PRESENCE_IDLE_DELAY_MS);
+        } else {
+            if (pendingIdleTimer) { clearTimeout(pendingIdleTimer); pendingIdleTimer = null; }
+            const stillFreshOnline = lastPresenceStatus === 'online' && (Date.now() - lastPresenceWriteAt) < PRESENCE_ONLINE_REFRESH_MS;
+            if (!stillFreshOnline) sendHeartbeat('online');
+        }
     });
 
     // --- ADMIN LISTENER OPTIMIZATION ---
