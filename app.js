@@ -14184,6 +14184,29 @@ window.real_populate_qp_code_session_dropdown = function () {
             return;
         }
 
+        // 🔴 [V12.8.94]: Confirm before saving while some courses still have no QP code
+        validateQPDuplicates();
+        const missingQPInputs = Array.from(qpCodeContainer.querySelectorAll('.qp-code-input[data-qp-missing]'));
+        if (missingQPInputs.length > 0) {
+            const total = qpCodeContainer.querySelectorAll('.qp-code-input').length;
+            const n = missingQPInputs.length;
+            const preview = missingQPInputs.slice(0, 5)
+                .map(inp => `<li>${escapeQPHtml(inp.dataset.course || '')}</li>`).join('');
+            const more = n > 5 ? `<li class="list-none text-gray-500">…and ${n - 5} more</li>` : '';
+            const proceed = await UiModal.confirm(
+                'Missing QP Codes',
+                `<p>${n} of ${total} ${n === 1 ? 'course has' : 'courses have'} no QP code:</p>
+                 <ul class="list-disc pl-5 my-2 text-sm text-red-800">${preview}${more}</ul>
+                 <p>Save anyway? Choose <b>Cancel</b> to go back and fill them in.</p>`
+            );
+            if (!proceed) {
+                const first = missingQPInputs[0];
+                (first.closest('.qp-code-row') || first).scrollIntoView({ behavior: 'smooth', block: 'center' });
+                if (!first.disabled) setTimeout(() => { try { first.focus({ preventScroll: true }); } catch (_) {} }, 150);
+                return;
+            }
+        }
+
         clearQPSortTimer();
 
         // V90 FIX: Ensure qpCodeMap is initialized before loading from storage
