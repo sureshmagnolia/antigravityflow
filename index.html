@@ -5,7 +5,7 @@
     <meta charset="UTF-8">
     <link rel="icon" type="image/svg+xml" href="magnolia-logo.svg?v=12.8.84">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ExamFlow v12.8.86</title>
+    <title>ExamFlow v12.8.92</title>
 
     <script src="tailwind.js"></script>
     <script>
@@ -223,7 +223,7 @@
                 </svg>
                 <div class="flex flex-col justify-center min-w-0 pr-1">
                     <h1 class="text-sm md:text-lg font-bold text-white leading-none">
-                        ExamFlow <span class="text-[10px] font-normal text-gray-400 ml-1">v12.8.86</span>
+                        ExamFlow <span class="text-[10px] font-normal text-gray-400 ml-1">v12.8.92</span>
                         <button onclick="openManualNewTab()" class="ml-1 bg-indigo-800 hover:bg-indigo-700 text-white p-1 rounded shadow-sm transition border border-indigo-600" title="Open User Manual">
                             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-3.5 h-3.5 md:w-4 md:h-4">
                                 <path stroke-linecap="round" stroke-linejoin="round" d="M12 6.042A8.967 8.967 0 0 0 6 3.75c-1.052 0-2.062.18-3 .512v14.25A8.987 8.987 0 0 1 6 18c2.305 0 4.408.867 6 2.292m0-14.25a8.966 8.966 0 0 1 6-2.292c1.052 0 2.062.18 3 .512v14.25A8.987 8.987 0 0 0 18 18a8.967 8.967 0 0 0-6 2.292m0-14.25v14.25" />
@@ -2157,8 +2157,8 @@
             </div>
 
             <div id="view-qpcodes" class="container max-w-2xl mx-auto p-4 min-h-screen hidden">
-                <div class="bg-white p-8 rounded-lg shadow-xl w-full">
-                    <h1 class="text-3xl font-bold text-gray-800 mb-6">QP Code Settings</h1>
+                <div class="bg-white p-4 sm:p-8 rounded-lg shadow-xl w-full">
+                    <h1 class="text-2xl sm:text-3xl font-bold text-gray-800 mb-4 sm:mb-6">QP Code Settings</h1>
 
                     <div id="qpcode-content-wrapper" class="hidden">
                         <div class="mb-4">
@@ -2171,21 +2171,21 @@
                         </div>
 
                         <div id="qp-entry-section" class="hidden">
-                <div class="flex justify-between items-start mb-4">
-                <p class="text-gray-600 text-sm flex-1">
+                <div class="flex flex-col sm:flex-row sm:justify-between sm:items-start gap-3 mb-4">
+                <p class="text-gray-600 text-sm sm:flex-1 min-w-0">
                     Assign a Question Paper (QP) Code to each course. Codes are saved locally.
                 </p>
-                <div class="flex flex-col items-end">
-                    <div class="flex">
+                <div class="flex flex-col sm:items-end">
+                    <div class="flex flex-wrap gap-2">
                         <button id="import-qp-clipboard-btn"
                             onclick="window.showQPImportPrefixUI()"
-                            class="text-xs flex items-center gap-1 bg-blue-50 text-blue-700 border border-blue-300 px-3 py-1 rounded hover:bg-blue-100 transition shadow-sm shrink-0 ml-2"
+                            class="text-xs flex items-center gap-1 bg-blue-50 text-blue-700 border border-blue-300 px-3 py-1.5 rounded hover:bg-blue-100 transition shadow-sm shrink-0"
                             title="Copy QP codes from university portal and click this to auto-fill">
                             📋 Import from Clipboard
                         </button>
 
                         <button id="toggle-qp-lock-btn"
-                            class="text-xs flex items-center gap-1 bg-gray-100 text-gray-600 border border-gray-300 px-3 py-1 rounded hover:bg-gray-200 transition shadow-sm shrink-0 ml-2">
+                            class="text-xs flex items-center gap-1 bg-gray-100 text-gray-600 border border-gray-300 px-3 py-1.5 rounded hover:bg-gray-200 transition shadow-sm shrink-0">
                             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"
                                 stroke-width="1.5" stroke="currentColor" class="w-3.5 h-3.5">
                                 <path stroke-linecap="round" stroke-linejoin="round"
@@ -2199,9 +2199,9 @@
             
             <!-- Inline UI for QP Import Prefix and Alerts -->
             <div id="qp-import-inline-ui" class="hidden mb-4 p-3 bg-blue-50 border border-blue-200 rounded shadow-sm text-sm">
-                <div class="flex items-center gap-2 mb-2">
+                <div class="flex flex-wrap items-center gap-2 mb-2">
                     <span class="font-medium text-blue-800">📋 QP Import:</span>
-                    <input type="text" id="qp-import-prefix-input" placeholder="Prefix (e.g. K) - Optional" class="px-2 py-1 border border-gray-300 rounded shadow-sm flex-1 text-xs">
+                    <input type="text" id="qp-import-prefix-input" placeholder="Prefix (e.g. K) - Optional" class="px-2 py-1 border border-gray-300 rounded shadow-sm flex-1 min-w-[10rem] text-xs">
                     <button onclick="window.importQPFromClipboard()" class="bg-blue-600 text-white px-3 py-1 rounded shadow-sm hover:bg-blue-700 transition text-xs">Start Import</button>
                     <button onclick="document.getElementById('qp-import-inline-ui').classList.add('hidden')" class="bg-gray-200 text-gray-700 px-3 py-1 rounded shadow-sm hover:bg-gray-300 transition text-xs">Cancel</button>
                 </div>
@@ -2213,9 +2213,9 @@
                 <div class="flex items-start gap-2.5">
                     <span class="text-lg leading-none shrink-0 mt-0.5" aria-hidden="true">⚠️</span>
                     <div class="flex-1 min-w-0">
-                        <div class="flex items-center justify-between">
+                        <div class="flex flex-wrap items-center justify-between gap-1">
                             <span class="text-xs font-bold uppercase tracking-wider text-amber-800">Attention Required</span>
-                            <span id="qp-duplicate-count-badge" class="text-[11px] font-semibold bg-amber-200 text-amber-900 px-2 py-0.5 rounded-full"></span>
+                            <span id="qp-duplicate-count-badge" class="text-[11px] font-semibold bg-amber-200 text-amber-900 px-2 py-0.5 rounded-full whitespace-nowrap"></span>
                         </div>
                         <p id="qp-duplicate-warning-msg" class="text-xs text-amber-900 font-medium mt-1 leading-relaxed">
                             WARNING: Duplicate QP codes detected (Color-coded by duplicate pair). Please verify papers.
@@ -5971,7 +5971,7 @@
                     <!-- ================================================= -->
 
 <script src="session_export.js?v=12.8.84"></script>
-<script src="app.js?v=12.8.87"></script>
+<script src="app.js?v=12.8.92"></script>
 <script src="excel_extraction.js"></script>    
 <!-- Global Datalist for Searchable Parent Rooms -->
 <datalist id="parent-rooms-list"></datalist>
