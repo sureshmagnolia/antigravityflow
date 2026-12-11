@@ -207,6 +207,10 @@
                 return true;
             });
         }
+        // Legacy 'volunteers' list (older data, still read by the Invigilation Portal): union, never drop.
+        if (Array.isArray(out.volunteers) || Array.isArray(cloudSlot.volunteers)) {
+            out.volunteers = [...new Set([...(out.volunteers || []), ...(cloudSlot.volunteers || [])])];
+        }
         if (cloudSlot.supervision || out.supervision) {
             out.supervision = { ...(cloudSlot.supervision || {}), ...(out.supervision || {}) };
         }

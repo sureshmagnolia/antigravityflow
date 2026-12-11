@@ -4625,6 +4625,10 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
             });
         }
 
+        // Legacy 'volunteers' list (older data, still read by the Invigilation Portal): union, never drop.
+        if (Array.isArray(merged.volunteers) || Array.isArray(cloudSlot.volunteers)) {
+            merged.volunteers = [...new Set([...(merged.volunteers || []), ...(cloudSlot.volunteers || [])])];
+        }
         if (cloudSlot.supervision || merged.supervision) {
             merged.supervision = { ...(cloudSlot.supervision || {}), ...(merged.supervision || {}) };
         }
