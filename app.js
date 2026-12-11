@@ -1982,7 +1982,7 @@ window.recalcInvigSlots = async function () {
         if (staffUnsub) staffUnsub();
         if (slotsUnsub) slotsUnsub();
         if (sessionsUnsub) sessionsUnsub();
-        const syncLocal = (dataObj) => {
+        const syncLocal = (dataObj, source) => {
             if (!dataObj) return;
             const now = Date.now();
             Object.keys(dataObj).forEach(key => {
@@ -2013,6 +2013,36 @@ window.recalcInvigSlots = async function () {
                       // These keys are now strictly managed by the V2 Modular Sessions listener.
                       return;
                   }
+
+                // 🛡️ SESSION LIST GUARD: the copy of the session list kept in system_data/settings is older and
+                // shorter than the main one (system_data/operations). Loading settings only ADDS its sessions to
+                // this device's list (skipping sessions marked deleted); it never removes any. Otherwise a later
+                // Force Sync / restore / bulk delete would upload the short list and drop past sessions for everyone.
+                if (key === 'examAllKnownSessions' && source === 'settings') {
+                    try {
+                        const incomingList = typeof incoming === 'string' ? JSON.parse(incoming) : incoming;
+                        if (!Array.isArray(incomingList)) return;
+                        const localList = JSON.parse(localStorage.getItem('examAllKnownSessions') || '[]');
+                        const merged = Array.isArray(localList) ? localList.slice() : [];
+                        const norm = k => String(k || '').replace(/\s+/g, '').replace(/\|0?(\d):/, '|$1:').toLowerCase();
+                        const have = new Set(merged.map(norm));
+                        let deleted = {};
+                        try { deleted = JSON.parse(localStorage.getItem('examDeletedSessions') || '{}') || {}; } catch (_) {}
+                        const deletedSet = new Set(Object.keys(deleted).map(norm));
+                        incomingList.forEach(k => {
+                            const n = norm(k);
+                            if (!k || have.has(n) || deletedSet.has(n)) return;
+                            have.add(n);
+                            merged.push(k);
+                        });
+                        if (merged.length !== (Array.isArray(localList) ? localList.length : -1)) {
+                            localStorage.setItem('examAllKnownSessions', JSON.stringify(merged));
+                        }
+                    } catch (e) {
+                        console.warn('Session list merge skipped:', e);
+                    }
+                    return;
+                }
 
                 // Default: Direct sync for settings/simple strings
                 localStorage.setItem(key, typeof incoming === 'string' ? incoming : JSON.stringify(incoming));
@@ -2142,7 +2172,7 @@ window.recalcInvigSlots = async function () {
             const { getDoc, doc } = window.firebase;
             const snap = await getDoc(doc(db, "colleges", collegeId, "system_data", "settings"));
             if (snap.exists()) {
-                syncLocal(snap.data());
+                syncLocal(snap.data(), 'settings');
                 if (typeof loadRoomConfig === 'function') loadRoomConfig();
                 if (typeof loadStreamConfig === 'function') loadStreamConfig();
                 if (typeof renderExamNameSettings === 'function') renderExamNameSettings();
