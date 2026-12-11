@@ -2378,6 +2378,14 @@ window.recalcInvigSlots = async function () {
                 }
             }
 
+            // 🔁 Re-uploaded sessions: clear their old deletion markers BEFORE the session loop below,
+            // which otherwise purges a marked session's record. Only with the Cloud master file in hand.
+            if (navigator.onLine && cloudMasterHash && localMasterHash === cloudMasterHash && cloudLastUpload
+                && localStorage.getItem('pendingDriveRestoreSync') !== 'true'
+                && typeof window.clearStaleTombstones === 'function') {
+                try { await window.clearStaleTombstones(localStudents, cloudLastUpload); } catch (_) {}
+            }
+
             try {
                 const sessionsRef = collection(db, "colleges", collegeId, "sessions");
                 if (sessionsUnsub) { sessionsUnsub(); sessionsUnsub = null; }
@@ -3082,6 +3090,57 @@ window.ensureAllHistoricalSessionsLoaded = async function(options = {}) {
             return dateMatch && timeMatch;
         });
     };
+
+// 🔁 STALE DELETION MARKERS
+// A session deleted and later uploaded again for the same date and time used to keep its old deletion marker
+// (no version removed it), and every load then purged that live session's record (room allotment, QP codes).
+// A marker is stale when the session has students in a master file uploaded AFTER the marker was set: both
+// versions already show that session as live. Clears such markers on this device and in the Cloud (a Cloud
+// marker only if it is no newer than that upload). Live scr5 never clears them, and its devices re-upload their
+// whole local marker list on their next delete, so AGF repeats this check on every load.
+function normDeletionKey(k) { return String(k || '').replace(/\s+/g, '').replace(/\|0?(\d):/, '|$1:').toLowerCase(); }
+window.clearStaleTombstones = async function (students, uploadedAt) {
+    const uploadedMs = typeof uploadedAt === 'number' ? uploadedAt : Date.parse(uploadedAt || '');
+    if (!Array.isArray(students) || students.length === 0 || !uploadedMs) return [];
+    let local;
+    try { local = JSON.parse(localStorage.getItem('examDeletedSessions') || '{}') || {}; } catch (_) { return []; }
+
+    const live = new Set(students.map(st => normDeletionKey(`${(st.Date || '').trim().replace(/[-/]/g, '.')} | ${(st.Time || '').trim()}`)));
+    const isStale = (k, entry) => live.has(normDeletionKey(k)) && (Number(entry && entry.deletedAt) || 0) < uploadedMs;
+
+    const staleLocal = Object.keys(local).filter(k => isStale(k, local[k]));
+    if (staleLocal.length) {
+        staleLocal.forEach(k => delete local[k]);
+        localStorage.setItem('examDeletedSessions', JSON.stringify(local));
+    }
+
+    let staleCloud = [];
+    const cid = typeof getActiveCollegeId === 'function' ? getActiveCollegeId() : window.currentCollegeId;
+    const fb = window.firebase;
+    if (cid && fb && typeof fb.runTransaction === 'function' && navigator.onLine
+        && typeof isFirebaseCloudUser === 'function' && isFirebaseCloudUser()) {
+        try {
+            const tombRef = fb.doc(fb.db, 'colleges', cid, 'system_data', 'tombstones');
+            staleCloud = await fb.runTransaction(fb.db, async (tx) => {
+                const snap = await tx.get(tombRef);
+                const cloud = (snap.exists() && snap.data().tombstones) || {};
+                const keys = Object.keys(cloud).filter(k => isStale(k, cloud[k]));
+                if (keys.length) {
+                    const next = { ...cloud };
+                    keys.forEach(k => delete next[k]);
+                    tx.update(tombRef, { tombstones: next });
+                }
+                return keys;
+            });
+        } catch (e) {
+            console.warn('Stale deletion markers: Cloud copy not cleared (will retry on next load):', e);
+        }
+    }
+
+    const cleared = Array.from(new Set([...staleLocal, ...staleCloud]));
+    if (cleared.length) console.log(`🔁 Cleared deletion marker(s) of re-uploaded session(s): ${cleared.join(', ')}`);
+    return cleared;
+};
 
 // 🛡️ UNIVERSAL CASCADING PURGE: Purges exam session across Browser, Firebase Cloud, and Student Portal (NEVER touches Invigilation Slots/Attendance/Volunteering)
 window.cascadeDeleteSession = async function(sessionKey, skipIndexUpdate = false, options = {}) {
@@ -5129,6 +5188,11 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                     );
                     
                     console.log("📁 Master Data synced to Firebase Storage with hash:", newHash);
+
+                    // 🔁 Sessions uploaded again after a delete are live: clear their old deletion markers.
+                    if (typeof window.clearStaleTombstones === 'function') {
+                        try { await window.clearStaleTombstones(students, ts); } catch (_) {}
+                    }
                 }
             }
 

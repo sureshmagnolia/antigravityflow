@@ -20,8 +20,19 @@ window.SCR5_COMPAT = true;   // app.js and invigilation.js
 | 6 | `app.js`: master-file check at the start of `fetchHeavyData` (in `syncDataFromCloud`), plus `keepRegistry` in `downloadMasterBaseDataFromCloud` | Live `scr5` often saves student changes (uploads, edits, deletions) **only** to the master file `examBaseData.json` (fingerprint `colleges/{id}.baseDataHash`); the per-session records follow only when that session is saved. AGF used to download the master file only when it had no sessions at all, so it missed those changes. | Downloads the master file whenever its fingerprint changed (as `scr5` does), keeping past sessions already listed on this device. The per-session record then replaces a session's students **only if it was saved after the master file** (`meta.lastUpdated` later than `lastUploadEvent`). Skipped while this device has unsynced student changes or a restore in progress. |
 | 7 | `app.js`: `loadAllSessions` in `fetchHeavyData` | Live `scr5` rewrites the session list (`operations.examAllKnownSessions`) from its current students only, so past sessions, and sessions created in `scr5`, can be missing from it. AGF reads only sessions from the last 7 days onward plus that list. | Reads every session record, as `scr5` does (same read cost as `scr5`). |
 | 8 | `app.js`: master-file check in the `baseData` section of `syncDataToCloud` | Live `scr5` reads students **only** from the master file. If another device changed it since this device last synced, an upload from here would silently drop that device's students for every `scr5` user. | Before uploading, compares fingerprints; if they differ, downloads the Cloud master and adds back the sessions this device does not hold (deleted sessions excluded; this device's own sessions win). If that check fails, nothing is uploaded and the save is retried later. |
+| 9 | `app.js`: `clearStaleTombstones`, called in `fetchHeavyData` (before the session loop) and after the master-file upload | A session deleted and later uploaded again for the same date and time kept its old deletion marker (no version removed it). On every load, both versions then delete that live session's record (room allotment, QP codes). Live `scr5` devices also re-upload their whole local marker list on their next delete, so cleared markers can come back. | A marker is stale when the session has students in a master file uploaded after the marker was set. AGF clears such markers on the device and in the Cloud (a Cloud marker only if it is no newer than that upload), on every load and after each master upload. Markers of sessions with no students are kept. |
 
 Live `scr5`'s code is **not** changed.
+
+## Data cleanup done on 11.12.2026 (Govt. Victoria College)
+
+Four sessions had been deleted and uploaded again: 07.12.2026 10:00 AM, 14.12.2026 10:00 AM, 16.12.2026 10:00 AM and
+17.12.2026 02:00 PM. Their deletion markers were removed from `system_data/tombstones`. The 29 sessions that stay
+deleted (23.10–19.11.2026) were removed from `operations.examAllKnownSessions`, `settings.examAllKnownSessions` and
+`staff.examInvigilatorMapping`; their markers and their invigilation slot records (attendance, duty counts) were kept.
+A copy of the four records as they were before is in `D:\ExamFlowBackups\firebase_before_marker_cleanup_2026-12-11.json`
+on the admin's computer. Browsers that held the old markers before the cleanup can upload them again on their next
+session delete; AGF clears them again on its next load (item 9).
 
 ## Invigilation data guard (`firestore.rules`)
 
@@ -74,6 +85,7 @@ Do this only once **every** device runs the merged version (a release or two aft
    - `app.js`: the master-file check at the start of `fetchHeavyData` and the `masterFreshFromCloud` lines (item 6). `keepRegistry` may stay.
    - `app.js`: `loadAllSessions` (item 7) → back to `options.fullHistory`. **Run the console script first** (step D puts every Cloud session into the session list, which the 7-day window relies on).
    - `app.js`: the master-file check in the `baseData` upload (item 8).
+   - `app.js`: keep `clearStaleTombstones` and its two calls (item 9): merged code still has no other way to clear a re-uploaded session's marker.
    - `tools/scr5_dual_compat_cleanup.js` (run it once more first).
 3. The `firestore.rules` guard can stay as a permanent safety net (it adds one document read to each daily-record write) or be removed.
 4. Remove both `window.SCR5_COMPAT = ...` lines, and this file.
