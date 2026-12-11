@@ -24068,16 +24068,35 @@ window.loadInitialData = loadInitialData;
         });
     }
 
+    // Reads today's slots_daily record into the local slot copy for the dashboard panel.
+    // Once per day per page load; reads only, nothing is written to the Cloud.
+    async function loadTodaySlotShardForDashboard(shardId) {
+        if (window._dashboardTodayShardTried === shardId) return;
+        if (!navigator.onLine || typeof isFirebaseCloudUser !== 'function' || !isFirebaseCloudUser()) return;
+        const cid = window.currentCollegeId || localStorage.getItem('my_college_id');
+        if (!cid) return;
+        window._dashboardTodayShardTried = shardId;
+        try {
+            const { getDoc, doc } = window.firebase;
+            const snap = await getDoc(doc(window.firebase.db, "colleges", cid, "slots_daily", shardId));
+            if (!snap.exists()) return;
+            const shardMap = JSON.parse(snap.data().data || '{}');
+            if (Object.keys(shardMap).length === 0) return;
+            // Re-read the local copy now: another step may have written it during the read.
+            const local = JSON.parse(localStorage.getItem('examInvigilationSlots') || '{}') || {};
+            Object.keys(shardMap).forEach(k => { local[k] = shardMap[k]; }); // Cloud record is authoritative for its keys
+            localStorage.setItem('examInvigilationSlots', JSON.stringify(local));
+            renderDashboardInvigilation();
+        } catch (e) {
+            console.warn("Dashboard: could not load today's invigilation slots:", e);
+        }
+    }
+
     // Updated: Dashboard Invigilation Widget (Opens Modal instead of Print)
     function renderDashboardInvigilation() {
         const wrapper = document.getElementById('dashboard-invigilation-wrapper');
         const container = document.getElementById('dashboard-invigilation-buttons');
         if (!wrapper || !container) return;
-
-        const slotsJson = localStorage.getItem('examInvigilationSlots');
-        if (!slotsJson) { wrapper.classList.add('hidden'); return; }
-
-        const slots = JSON.parse(slotsJson);
 
         // Robust Date Matching (Matches "01.12.2025" or "1.12.2025")
         const today = new Date();
@@ -24089,12 +24108,18 @@ window.loadInitialData = loadInitialData;
         const todayStrPadded = `${pad(d)}.${pad(m)}.${y}`;
         const todayStrSimple = `${d}.${m}.${y}`;
 
+        let slots = {};
+        try { slots = JSON.parse(localStorage.getItem('examInvigilationSlots') || '{}') || {}; } catch (_) { slots = {}; }
+
         const todayKeys = Object.keys(slots).filter(k =>
             k.startsWith(todayStrPadded) || k.startsWith(todayStrSimple)
         );
 
         if (todayKeys.length === 0) {
             wrapper.classList.add('hidden');
+            // Startup no longer loads every slot shard (v12.8.91), so this device's copy may hold
+            // nothing for today. Read today's daily record once (1 read) and draw the panel again.
+            loadTodaySlotShardForDashboard(`${y}-${pad(m)}-${pad(d)}`);
             return;
         }
 
