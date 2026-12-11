@@ -31121,6 +31121,26 @@ function generateInvigilatorSummaryPDF() {
 }
 
 // --- ACQUITTANCE LOGIC (Pro Feature) ---
+// Startup no longer loads every slot shard (v12.8.91), so this device's slot copy may lack the billed
+// sessions and the staff list would miss their duties. Load all slots from the Cloud first (delta mirror:
+// only changed days are read). Returns false when the list must not be built.
+async function ensureSlotsForAcquittance() {
+    const container = document.getElementById('remuneration-output');
+    if (!container || container.querySelectorAll('.print-page').length === 0) return true; // getAcquittanceData explains
+    const cloudUser = typeof window.isFirebaseCloudUser === 'function' && window.isFirebaseCloudUser();
+    if (!cloudUser || typeof window.fetchSlotsData !== 'function') return true;
+    if (!navigator.onLine) {
+        await UiModal.alert("⚠️ Offline: the acquittance needs the latest invigilation duties from the Cloud. Please connect and try again.");
+        return false;
+    }
+    const slots = await window.fetchSlotsData();
+    if (!slots) {
+        await UiModal.alert("⚠️ Could not load invigilation duties from the Cloud, so the acquittance could be incomplete. Please try again.");
+        return false;
+    }
+    return true;
+}
+
 function getAcquittanceData() {
     const container = document.getElementById('remuneration-output');
     const billPages = container ? container.querySelectorAll('.print-page') : [];
@@ -31290,7 +31310,8 @@ function getAcquittanceData() {
 }
 
 // --- HTML PREVIEW FOR ACQUITTANCE (Pro Feature) ---
-function previewAcquittanceHTML() {
+async function previewAcquittanceHTML() {
+    if (!(await ensureSlotsForAcquittance())) return;
     const data = getAcquittanceData();
     if (!data) return;
 
@@ -31370,7 +31391,8 @@ function previewAcquittanceHTML() {
     }
 }
     
-function generateAcquittancePDF() {
+async function generateAcquittancePDF() {
+    if (!(await ensureSlotsForAcquittance())) return;
     const data = getAcquittanceData();
     if (!data) return;
 
@@ -31421,7 +31443,8 @@ function generateAcquittancePDF() {
     doc.save(`Acquittance_${data.stream}_${window.getIsoDateLocal(new Date())}.pdf`);
 }
 
-function generateAcquittanceCSV() {
+async function generateAcquittanceCSV() {
+    if (!(await ensureSlotsForAcquittance())) return;
     const data = getAcquittanceData();
     if (!data) return;
 
