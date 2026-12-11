@@ -17,6 +17,9 @@ window.SCR5_COMPAT = true;   // app.js and invigilation.js
 | 3 | `app.js`: `rememberSeatBuckets` / `sweepExpiredSeatBuckets` | Live `scr5` removes expired seating (full doc + index entry) but does not know about AGF's small seating buckets (`<docId>_b0..15`), so they would be left behind. | Each AGF device remembers the buckets it published and deletes them once the exam date has passed. Zero reads. |
 | 4 | `app.js`: staff section of `syncDataToCloud` | Live `scr5` deletes staff without adding a deletion marker, so an AGF device holding an older copy would upload the deleted person again. | The main app never adds staff itself, so a person found only in this device's copy (and not in a non-empty Cloud list) is not uploaded again. Skipped during a backup restore (`pendingDriveRestoreSync`) and while the Invigilation Portal on this device has unsynced staff changes. |
 | 5 | `invigilation.js`: `migrateOldSlotsData` wrapper | Overlapping listener events could start two merges; the first one clears the legacy field. | One merge at a time; a newer legacy copy that arrives mid-merge is queued and merged straight after. |
+| 6 | `app.js`: master-file check at the start of `fetchHeavyData` (in `syncDataFromCloud`), plus `keepRegistry` in `downloadMasterBaseDataFromCloud` | Live `scr5` often saves student changes (uploads, edits, deletions) **only** to the master file `examBaseData.json` (fingerprint `colleges/{id}.baseDataHash`); the per-session records follow only when that session is saved. AGF used to download the master file only when it had no sessions at all, so it missed those changes. | Downloads the master file whenever its fingerprint changed (as `scr5` does), keeping past sessions already listed on this device. The per-session record then replaces a session's students **only if it was saved after the master file** (`meta.lastUpdated` later than `lastUploadEvent`). Skipped while this device has unsynced student changes or a restore in progress. |
+| 7 | `app.js`: `loadAllSessions` in `fetchHeavyData` | Live `scr5` rewrites the session list (`operations.examAllKnownSessions`) from its current students only, so past sessions, and sessions created in `scr5`, can be missing from it. AGF reads only sessions from the last 7 days onward plus that list. | Reads every session record, as `scr5` does (same read cost as `scr5`). |
+| 8 | `app.js`: master-file check in the `baseData` section of `syncDataToCloud` | Live `scr5` reads students **only** from the master file. If another device changed it since this device last synced, an upload from here would silently drop that device's students for every `scr5` user. | Before uploading, compares fingerprints; if they differ, downloads the Cloud master and adds back the sessions this device does not hold (deleted sessions excluded; this device's own sessions win). If that check fails, nothing is uploaded and the save is retried later. |
 
 Live `scr5`'s code is **not** changed.
 
@@ -44,6 +47,7 @@ sign in as the college admin, paste the file into the browser console: it prints
 - merges any legacy slot copy into the daily shards (people preserved), then removes the legacy copy if unchanged;
 - deletes AGF seating buckets that are no longer current (full seating docs and the portal index are untouched);
 - removes deletion markers of staff who are back in the staff list (the staff list is untouched).
+- adds every session that has a Cloud record to the session list (nothing removed; deleted sessions skipped).
 
 It is safe to run again later (for example before merging AGF), and does nothing when there is nothing to fix.
 
@@ -53,7 +57,8 @@ It is safe to run again later (for example before merging AGF), and does nothing
 - Session deletion markers (`system_data/tombstones`): live `scr5` already reads them.
 - Student Portal: AGF still writes the full seating doc, and `student.html` falls back to it whenever a bucket is not provably current (for example after `scr5` republishes).
 - Slot mirror (`slot_mirror.js`): every live `scr5` shard writer stamps `lastUpdated`. The one using the device clock is covered by the 24-hour look-back.
-- Master student file: still uploaded as the single `examBaseData.json` that live `scr5` reads.
+- Master student file: still uploaded as the single `examBaseData.json` that live `scr5` reads (item 8 keeps it complete).
+- All other shared records (settings, operations, allocation, staff, deletion markers, daily slot records, logs, presence, Storage archives): same paths and field formats in both versions. AGF's only new fields (`deletedStaffEmails`, `expireAt` on logs, `pubId` on seating) are ignored by `scr5`.
 
 ## Removing the layer after AGF is merged to scr5
 
@@ -66,6 +71,9 @@ Do this only once **every** device runs the merged version (a release or two aft
    - `app.js`: `SEAT_BUCKET_REGISTRY_KEY`, `rememberSeatBuckets`, `sweepExpiredSeatBuckets` and their two call sites in `publishSeatingToPublic`. Merged code deletes buckets wherever it deletes seating docs, so these are no longer needed.
    - `app.js`: the `if (window.SCR5_COMPAT && cloudStaff.length > 0 ...)` block in the staff sync (stale local copies).
    - `invigilation.js`: the `invigSlotMigrationInFlight` wrapper may stay (harmless) or be folded back into `migrateOldSlotsData`.
+   - `app.js`: the master-file check at the start of `fetchHeavyData` and the `masterFreshFromCloud` lines (item 6). `keepRegistry` may stay.
+   - `app.js`: `loadAllSessions` (item 7) → back to `options.fullHistory`. **Run the console script first** (step D puts every Cloud session into the session list, which the 7-day window relies on).
+   - `app.js`: the master-file check in the `baseData` upload (item 8).
    - `tools/scr5_dual_compat_cleanup.js` (run it once more first).
 3. The `firestore.rules` guard can stay as a permanent safety net (it adds one document read to each daily-record write) or be removed.
 4. Remove both `window.SCR5_COMPAT = ...` lines, and this file.

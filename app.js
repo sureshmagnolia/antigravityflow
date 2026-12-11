@@ -2328,7 +2328,7 @@ window.recalcInvigSlots = async function () {
             console.log("☁️ Fetching Data (Economic Window Mode)...");
 
             // --- 🏠 LOAD LOCAL DATA IMMEDIATELY ---
-            const localStudents = await loadExamDataIDB() || [];
+            let localStudents = await loadExamDataIDB() || [];
             if (localStudents.length > 0) {
                 allStudentData = localStudents;
                 console.log(`🏠 Local Students found: ${allStudentData.length}. Initializing UI...`);
@@ -2345,10 +2345,38 @@ window.recalcInvigSlots = async function () {
                 } catch(e) {}
             }
 
-            const localMasterHash = localStorage.getItem('localBaseDataHash');
+            let localMasterHash = localStorage.getItem('localBaseDataHash');
             const cloudMasterHash = currentCollegeData && currentCollegeData.baseDataHash;
             const cloudLastUpload = (currentCollegeData && currentCollegeData.lastUploadEvent) || "";
-            const localLastUpload = localStorage.getItem('lastUploadEvent') || "";
+            let localLastUpload = localStorage.getItem('lastUploadEvent') || "";
+            let masterFreshFromCloud = false;
+
+            // 🔁 [SCR5-COMPAT]: live scr5 changes students only in the master file (examBaseData.json, fingerprint
+            // colleges/{cid}.baseDataHash); per-session records follow only when that session is saved. Like scr5,
+            // download the master file whenever its fingerprint changed, BEFORE the per-session (Tier 2) checks.
+            // Skipped while this device has unsynced student changes or a restore in progress.
+            if (window.SCR5_COMPAT && navigator.onLine && (cloudMasterHash || cloudLastUpload)
+                && localStorage.getItem('pendingDriveRestoreSync') !== 'true'
+                && !(typeof hasPendingCloudSectionSync === 'function' && hasPendingCloudSectionSync('baseData'))) {
+                const masterInSync = localStudents.length > 0 && (
+                    (cloudMasterHash && localMasterHash === cloudMasterHash) ||
+                    (!cloudMasterHash && cloudLastUpload && localLastUpload === cloudLastUpload));
+                if (!masterInSync) {
+                    try {
+                        console.log('🔁 [SCR5-COMPAT] Master student file changed on Cloud: downloading it (as live scr5 does).');
+                        updateLoaderProgress(60, "Downloading updated student database...");
+                        const dl = await downloadMasterBaseDataFromCloud(collegeId, { cloudLastUpload, keepRegistry: true });
+                        if (dl && dl.count > 0) {
+                            localStudents = await loadExamDataIDB() || [];
+                            localMasterHash = localStorage.getItem('localBaseDataHash');
+                            localLastUpload = localStorage.getItem('lastUploadEvent') || localLastUpload;
+                            masterFreshFromCloud = true;
+                        }
+                    } catch (e) {
+                        console.warn('🔁 [SCR5-COMPAT] Master student file download postponed:', e);
+                    }
+                }
+            }
 
             try {
                 const sessionsRef = collection(db, "colleges", collegeId, "sessions");
@@ -2376,15 +2404,19 @@ window.recalcInvigSlots = async function () {
                 todayMidnight.setHours(0, 0, 0, 0);
                 const activeWindowCutoff = todayMidnight.getTime() - (7 * 86400000);
 
-                updateLoaderProgress(72, "Syncing active exam sessions (Today -7d to upcoming)...");
+                // 🔁 [SCR5-COMPAT]: live scr5 reads every session and does not keep the session registry
+                // (operations.examAllKnownSessions) current, so sessions it created can be missing from the registry
+                // or (older data) lack meta.examTimestamp. While SCR5_COMPAT is on, read all sessions like scr5 does.
+                const loadAllSessions = options.fullHistory || window.SCR5_COMPAT === true;
+                updateLoaderProgress(72, loadAllSessions ? "Syncing exam sessions..." : "Syncing active exam sessions (Today -7d to upcoming)...");
                 let sessionSnap = await cloudOpWithNetworkGuard(
-                    getDocs(options.fullHistory ? sessionsRef : query(sessionsRef, where("meta.examTimestamp", ">=", activeWindowCutoff))),
+                    getDocs(loadAllSessions ? sessionsRef : query(sessionsRef, where("meta.examTimestamp", ">=", activeWindowCutoff))),
                     'checking active Cloud sessions',
                     20000
                 );
 
                 // If between exam seasons (no exams in last 7 days or upcoming), fetch up to 3 latest sessions instead of full table
-                if (sessionSnap.empty && !options.fullHistory) {
+                if (sessionSnap.empty && !loadAllSessions) {
                     const latestQuery = (typeof limit === 'function')
                         ? query(sessionsRef, orderBy("meta.examTimestamp", "desc"), limit(3))
                         : sessionsRef;
@@ -2474,7 +2506,17 @@ window.recalcInvigSlots = async function () {
                             const localCount = localDB.filter(stu => stu.Date === s.date && stu.Time === s.time).length;
                             const cloudSHash = (s.meta && s.meta.sessionHash) || s.sessionHash;
                             const localSHash = localSessionHashes[sessionKey];
-                            const needsFetch = cloudSHash ? (localSHash !== cloudSHash) : (localCount !== s.meta.studentCount);
+                            let needsFetch = cloudSHash ? (localSHash !== cloudSHash) : (localCount !== s.meta.studentCount);
+                            // 🔁 [SCR5-COMPAT]: scr5 often saves student changes only to the master file. When the master was
+                            // just downloaded and this session's own record is not newer than it, keep the master's students.
+                            if (needsFetch && masterFreshFromCloud && localCount > 0 && cloudLastUpload) {
+                                const sessionUpd = Date.parse((s.meta && s.meta.lastUpdated) || '');
+                                const masterUpd = Date.parse(cloudLastUpload);
+                                if (!(sessionUpd > masterUpd)) {
+                                    needsFetch = false;
+                                    if (cloudSHash) localSessionHashes[sessionKey] = cloudSHash;
+                                }
+                            }
                             if (needsFetch) {
                                 console.log(`📡 [Tier 2 Fetch]: Session "${sessionKey}" has latest data on Cloud (${cloudSHash || 'count diff'}). Queuing download...`);
                                 sessionsNeedingFetch.push({ sessionKey, docId: docSnap.id, cloudSHash: cloudSHash || null });
@@ -3818,7 +3860,7 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         }, delayMs);
     }
 
-    async function downloadMasterBaseDataFromCloud(collegeId, { reportStep = null, cloudLastUpload = '' } = {}) {
+    async function downloadMasterBaseDataFromCloud(collegeId, { reportStep = null, cloudLastUpload = '', keepRegistry = false } = {}) {
         const cid = collegeId || getActiveCollegeId();
         if (!cid || !window.firebase) return { ok: true, empty: true };
 
@@ -3864,6 +3906,10 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 const d = (s.Date || "").trim().replace(/[-/]/g, '.');
                 return `${d} | ${s.Time}`;
             }));
+            if (keepRegistry) {
+                // Keep past sessions listed (the master file holds only current sessions)
+                try { JSON.parse(localStorage.getItem('examAllKnownSessions') || '[]').forEach(sk => sk && sessions.add(sk)); } catch (_) {}
+            }
             localStorage.setItem('examAllKnownSessions', JSON.stringify(Array.from(sessions)));
 
             // Refresh per-session local hashes so Tier 2 fetch matches freshly downloaded master DB
@@ -3878,7 +3924,10 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 for (const [sk, list] of Object.entries(bySess)) {
                     updatedHashes[sk] = await calculateDataHash(list);
                 }
-                localStorage.setItem('examLocalSessionHashes', JSON.stringify(updatedHashes));
+                const finalHashes = keepRegistry
+                    ? Object.assign((() => { try { return JSON.parse(localStorage.getItem('examLocalSessionHashes') || '{}'); } catch (_) { return {}; } })(), updatedHashes)
+                    : updatedHashes;
+                localStorage.setItem('examLocalSessionHashes', JSON.stringify(finalHashes));
             } catch (_) {}
 
             updateSyncStatus("Synced (Storage)", "success");
@@ -5017,7 +5066,39 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
             }
 
             else if (targetSection === 'baseData') {
-                const students = await loadExamDataIDB();
+                let students = await loadExamDataIDB();
+                // 🔁 [SCR5-COMPAT]: live scr5 reads ONLY this master file for students. If another device changed it
+                // since this device last synced it, add back the sessions this device does not hold (skipping deleted
+                // ones) so an upload from here never drops another device's students. This device's own sessions win.
+                if (students && window.SCR5_COMPAT) {
+                    try {
+                        const rootSnap = await cloudOpWithNetworkGuard(window.firebase.getDoc(doc(db, "colleges", cid)), 'checking master database checksum', 20000);
+                        const cloudHash = rootSnap.exists() ? rootSnap.data().baseDataHash : null;
+                        const myHash = localStorage.getItem('localBaseDataHash');
+                        if (cloudHash && cloudHash !== myHash) {
+                            const { storage: _st, ref: _ref, getDownloadURL: _url } = window.firebase;
+                            const url = await cloudOpWithNetworkGuard(_url(_ref(_st, `colleges/${cid}/data/examBaseData.json`)), 'locating current master database', 15000);
+                            const resp = await fetch(url);
+                            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                            const cloudStudents = await resp.json();
+                            if (Array.isArray(cloudStudents) && cloudStudents.length) {
+                                const keyOf = st => `${(st.Date || '').trim().replace(/[-/]/g, '.')} | ${(st.Time || '').trim()}`;
+                                const mine = new Set(students.map(keyOf));
+                                const tomb = (() => { try { return JSON.parse(localStorage.getItem('examDeletedSessions') || '{}'); } catch (_) { return {}; } })();
+                                const extra = cloudStudents.filter(st => !mine.has(keyOf(st)) && !tomb[keyOf(st)]);
+                                if (extra.length) {
+                                    students = [...students, ...extra];
+                                    await saveExamDataIDB(students, true, true);
+                                    allStudentData = students;
+                                    console.log(`🔁 [SCR5-COMPAT] Kept ${extra.length} student record(s) from sessions changed on another device.`);
+                                }
+                            }
+                        }
+                    } catch (mergeErr) {
+                        // Never upload a possibly partial list: stop here, retry later
+                        throw makeCloudSyncError(`Could not verify the Cloud master database before upload (${mergeErr.message || mergeErr}).`, 'MASTER_CHECK_FAILED');
+                    }
+                }
                 if (students) {
                     const { storage, ref, uploadString } = window.firebase;
                     const storageRef = ref(storage, `colleges/${cid}/data/examBaseData.json`);

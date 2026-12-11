@@ -16,6 +16,9 @@
  *      and the portal index are NOT changed.
  *   C. Staff: removes stale deletion markers (system_data/staff.deletedStaffEmails) for people who are in the
  *      staff list again (re-added in scr5). The staff list itself is NOT changed.
+ *   D. Session list: adds every session that has a Cloud record (colleges/{id}/sessions) to the session registry
+ *      (system_data/operations.examAllKnownSessions), which live scr5 rewrites from its current students only.
+ *      Nothing is removed from the registry, and deleted sessions (tombstones) are not added.
  *
  * Safe to run more than once. Remove this file when AGF is merged to scr5 (see SCR5_COMPAT.md).
  */
@@ -182,6 +185,33 @@
         };
     }
 
+    async function planRegistry(fb, cid) {
+        const { db, doc, getDoc, getDocs, collection } = fb;
+        const ref = doc(db, 'colleges', cid, 'system_data', 'operations');
+        const snap = await getDoc(ref);
+        const raw = snap.exists() ? snap.data().examAllKnownSessions : undefined;
+        let known = [];
+        try { known = typeof raw === 'string' ? JSON.parse(raw) : (Array.isArray(raw) ? raw : []); } catch (_) { known = []; }
+        if (!Array.isArray(known)) known = [];
+        const tombSnap = await getDoc(doc(db, 'colleges', cid, 'system_data', 'tombstones'));
+        const tomb = (tombSnap.exists() && tombSnap.data().tombstones) || {};
+        const sessions = await getDocs(collection(db, 'colleges', cid, 'sessions'));
+        const have = new Set(known);
+        const missing = [];
+        sessions.forEach(d => {
+            const s = d.data();
+            if (!s || !s.date || !s.time) return;
+            const key = `${s.date} | ${s.time}`;
+            if (!have.has(key) && !tomb[key]) { have.add(key); missing.push(key); }
+        });
+        if (!missing.length) return { summary: `${known.length} session(s) listed, ${sessions.size} Cloud session record(s): none missing.`, ops: [] };
+        const next = [...known, ...missing];
+        return {
+            summary: `${missing.length} session(s) with a Cloud record missing from the list will be added: ${missing.join(', ')}.`,
+            ops: [b => b.set(ref, { examAllKnownSessions: typeof raw === 'string' || raw === undefined ? JSON.stringify(next) : next }, { merge: true })]
+        };
+    }
+
     async function run({ apply = false } = {}) {
         const fb = window.firebase;
         const cid = window.currentCollegeId;
@@ -190,7 +220,7 @@
             return;
         }
         console.log(`%c${apply ? 'APPLYING' : 'DRY RUN (no changes)'} — college ${cid}`, 'font-weight:bold');
-        const steps = [['A. Slots', planSlots], ['B. Seating buckets', planSeating], ['C. Staff markers', planStaff]];
+        const steps = [['A. Slots', planSlots], ['B. Seating buckets', planSeating], ['C. Staff markers', planStaff], ['D. Session list', planRegistry]];
         const report = {};
         for (const [label, plan] of steps) {
             try {
