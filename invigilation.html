@@ -13,9 +13,9 @@
     import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
     import {
         initializeFirestore, getFirestore, doc, getDoc, setDoc, deleteDoc,
-        collection, query, where, getDocs, orderBy,
+        collection, query, where, getDocs, orderBy, documentId,
         addDoc, updateDoc, arrayUnion, arrayRemove, deleteField,
-        onSnapshot, writeBatch
+        onSnapshot, writeBatch, persistentLocalCache, persistentMultipleTabManager
     } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
 
 
@@ -30,10 +30,20 @@
         };
 
         const app = initializeApp(firebaseConfig);
+        let invigDb;
+        try {
+            invigDb = initializeFirestore(app, {
+                localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+                experimentalAutoDetectLongPolling: true
+            });
+        } catch (fsErr) {
+            console.warn("Firestore persistent cache init failed:", fsErr);
+            invigDb = getFirestore(app);
+        }
         window.firebase = {
-            auth: getAuth(app), db: initializeFirestore(app, { experimentalAutoDetectLongPolling: true }), provider: new GoogleAuthProvider(),
+            auth: getAuth(app), db: invigDb, provider: new GoogleAuthProvider(),
             signInWithPopup, signOut, onAuthStateChanged,
-            doc, getDoc, setDoc, updateDoc, arrayUnion, arrayRemove, collection, query, where, getDocs, onSnapshot, writeBatch, deleteField
+            doc, getDoc, setDoc, updateDoc, arrayUnion, arrayRemove, collection, query, where, getDocs, documentId, onSnapshot, writeBatch, deleteField
         };
 
     </script>
@@ -82,6 +92,7 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.6.0/jspdf.plugin.autotable.min.js"></script>
     <!-- Google Drive API Client -->
     <script src="drive_sync.js?v=v6"></script>
+    <script src="slot_mirror.js?v=12.8.104"></script>
     <script src="https://accounts.google.com/gsi/client" onload="gisLoaded()" async defer></script>
     <script src="https://apis.google.com/js/api.js" onload="gapiLoaded()" async defer></script>
 </head>
@@ -198,6 +209,31 @@
             </button>
         </div>
     </header>
+
+    <!-- ⚠️ CONSPICUOUS TOP BAR FOR FAILED / RETRYING INVIGILATION CLOUD SYNCS -->
+    <div id="invig-sync-banner"
+        class="hidden shrink-0 w-full z-40 relative bg-amber-50 border-b border-amber-300 text-amber-950 shadow-sm transition-colors duration-200"
+        role="region" aria-live="polite">
+        <div id="invig-sync-bar-anim" class="hidden h-1 w-full bg-indigo-100 overflow-hidden relative">
+            <div class="h-full w-1/3 bg-indigo-600 animate-pulse"></div>
+        </div>
+        <div class="max-w-7xl mx-auto px-3 py-1.5 flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2 min-w-0 flex-1">
+                <span id="invig-sync-icon" class="w-6 h-6 rounded-full bg-red-100 text-red-600 flex items-center justify-center shrink-0 text-xs font-bold animate-pulse">!</span>
+                <div class="min-w-0 flex-1">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                        <span id="invig-sync-title" class="text-xs font-extrabold tracking-tight">Cloud Sync Pending — Saved Locally Only</span>
+                        <span id="invig-sync-count" class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-red-600 text-white">1 pending</span>
+                    </div>
+                    <p id="invig-sync-detail" class="text-[11px] font-medium text-amber-900/90 truncate">Check internet connection. Will auto-sync when online or click Retry.</p>
+                </div>
+            </div>
+            <button id="invig-sync-retry-btn" type="button" onclick="if(window.retryPendingInvigSyncs) window.retryPendingInvigSyncs({ manual: true })"
+                class="px-3 py-1 rounded-lg text-xs font-extrabold bg-red-600 hover:bg-red-700 text-white shadow-sm border border-red-700 transition shrink-0 cursor-pointer">
+                Retry Sync
+            </button>
+        </div>
+    </div>
 
     <main class="flex-1 overflow-y-auto p-3 sm:p-4 md:p-6 relative max-w-full overflow-x-hidden">
 
@@ -2477,7 +2513,7 @@
         </div>
     </div>
 
-    <script type="module" src="invigilation.js?v=12.8.87">
+    <script type="module" src="invigilation.js?v=12.8.104">
     </script>
 
 
